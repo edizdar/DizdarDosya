@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="12" y1="8" x2="96" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E292B" />
+      <stop offset="100%" stop-color="#061419" />
+    </linearGradient>
+    <linearGradient id="tabGrad" x1="20" y1="22" x2="88" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    <linearGradient id="flapGrad" x1="18" y1="35" x2="88" y2="87" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep Obsidian-Teal Rounded Squircle Background -->
+  <path d="M24,6h60a18,18 0 0,1 18,18v60a18,18 0 0,1 -18,18h-60a18,18 0 0,1 -18,-18v-60a18,18 0 0,1 18,-18z" fill="url(#bgGrad)" />
+
+  <!-- Subtle Emerald-Cyan Outer Rim -->
+  <path d="M24,8h60a16,16 0 0,1 16,16v60a16,16 0 0,1 -16,16h-60a16,16 0 0,1 -16,-16v-60a16,16 0 0,1 16,-16z" fill="none" stroke="#10B981" stroke-opacity="0.55" stroke-width="2.4" />
+
+  <!-- Soft Ambient Glow -->
+  <circle cx="54" cy="56" r="36" fill="#00E5FF" fill-opacity="0.13" />
+
+  <!-- Back Folder Tab (Gold/Amber) -->
+  <path d="M20,30 C20,25.5 23.5,22 28,22 L45,22 C47.5,22 49.5,23.2 51,25.2 L55.5,31 L80,31 C84.5,31 88,34.5 88,39 L88,52 L20,52 Z" fill="url(#tabGrad)" />
+
+  <!-- Peeking White Document Sheet -->
+  <path d="M26,34 C26,31.8 27.8,30 30,30 L78,30 C80.2,30 82,31.8 82,34 L82,50 L26,50 Z" fill="#F1F5F9" />
+
+  <!-- Shadow Under Front Flap -->
+  <path d="M18,41 L90,41 L88,82 C88,86 84.5,89 80,89 L28,89 C23.5,89 20,86 20,82 Z" fill="#000000" fill-opacity="0.2" />
+
+  <!-- Front Glossy Folder Body (Emerald to Cyan) -->
+  <path d="M18,41 C18,37.5 20.8,35 24.5,35 L83.5,35 C87.2,35 90,37.5 90,41 L87.5,79 C87.2,83.5 83.5,87 79,87 L29,87 C24.5,87 20.8,83.5 20.5,79 Z" fill="url(#flapGrad)" />
+
+  <!-- Top Specular Highlight -->
+  <path d="M24.5,35 L83.5,35 C86.8,35 89.2,37 89.7,39.5 L18.3,39.5 C18.8,37 21.2,35 24.5,35 Z" fill="#FFFFFF" fill-opacity="0.27" />
+
+  <!-- Center Handle Accent Pill -->
+  <path d="M42,57 L66,57 C68.2,57 70,58.8 70,61 C70,63.2 68.2,65 66,65 L42,65 C39.8,65 38,63.2 38,61 C38,58.8 39.8,57 42,57 Z" fill="#FFFFFF" fill-opacity="0.92" />
+  <path d="M46,71 L62,71 C63.1,71 64,71.9 64,73 C64,74.1 63.1,75 62,75 L46,75 C44.9,75 44,74.1 44,73 C44,71.9 44.9,71 46,71 Z" fill="#06282B" fill-opacity="0.35" />
+</svg>

@@ -1,0 +1,90 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep Obsidian-Teal Rounded Squircle Background -->
+    <path android:pathData="M24,6h60a18,18 0 0,1 18,18v60a18,18 0 0,1 -18,18h-60a18,18 0 0,1 -18,-18v-60a18,18 0 0,1 18,-18z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="8"
+                android:endX="96"
+                android:endY="100"
+                android:type="linear">
+                <item android:color="#0E292B" android:offset="0.0" />
+                <item android:color="#061419" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Emerald-Cyan Outer Rim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#10B981"
+        android:strokeAlpha="0.55"
+        android:strokeWidth="2.4"
+        android:pathData="M24,8h60a16,16 0 0,1 16,16v60a16,16 0 0,1 -16,16h-60a16,16 0 0,1 -16,-16v-60a16,16 0 0,1 16,-16z" />
+
+    <!-- Soft Radial Ambient Glow Behind Folder -->
+    <path
+        android:fillColor="#2200E5FF"
+        android:pathData="M54,20a36,36 0 1,0 0,72a36,36 0 1,0 0,-72z" />
+
+    <!-- Back Folder Tab (Warm Gold/Amber Accent) -->
+    <path android:pathData="M20,30 C20,25.5 23.5,22 28,22 L45,22 C47.5,22 49.5,23.2 51,25.2 L55.5,31 L80,31 C84.5,31 88,34.5 88,39 L88,52 L20,52 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="20"
+                android:startY="22"
+                android:endX="88"
+                android:endY="50"
+                android:type="linear">
+                <item android:color="#FBBF24" android:offset="0.0" />
+                <item android:color="#D97706" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Peeking White Document Sheet Inside Folder -->
+    <path
+        android:fillColor="#F1F5F9"
+        android:pathData="M26,34 C26,31.8 27.8,30 30,30 L78,30 C80.2,30 82,31.8 82,34 L82,50 L26,50 Z" />
+
+    <!-- Subtle Shadow Under Front Flap -->
+    <path
+        android:fillColor="#33000000"
+        android:pathData="M18,41 L90,41 L88,82 C88,86 84.5,89 80,89 L28,89 C23.5,89 20,86 20,82 Z" />
+
+    <!-- Front Glossy Folder Body (Emerald to Cyan Gradient) -->
+    <path android:pathData="M18,41 C18,37.5 20.8,35 24.5,35 L83.5,35 C87.2,35 90,37.5 90,41 L87.5,79 C87.2,83.5 83.5,87 79,87 L29,87 C24.5,87 20.8,83.5 20.5,79 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="18"
+                android:startY="35"
+                android:endX="88"
+                android:endY="87"
+                android:type="linear">
+                <item android:color="#10B981" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Top Specular Highlight on Front Flap -->
+    <path
+        android:fillColor="#44FFFFFF"
+        android:pathData="M24.5,35 L83.5,35 C86.8,35 89.2,37 89.7,39.5 L18.3,39.5 C18.8,37 21.2,35 24.5,35 Z" />
+
+    <!-- Sleek Center Handle / File Accent Pill -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.92"
+        android:pathData="M42,57 L66,57 C68.2,57 70,58.8 70,61 C70,63.2 68.2,65 66,65 L42,65 C39.8,65 38,63.2 38,61 C38,58.8 39.8,57 42,57 Z" />
+    <path
+        android:fillColor="#06282B"
+        android:fillAlpha="0.35"
+        android:pathData="M46,71 L62,71 C63.1,71 64,71.9 64,73 C64,74.1 63.1,75 62,75 L46,75 C44.9,75 44,74.1 44,73 C44,71.9 44.9,71 46,71 Z" />
+</vector>
