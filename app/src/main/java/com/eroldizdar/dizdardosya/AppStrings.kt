@@ -30,6 +30,38 @@ object LanguagePrefs {
     }
 }
 
+object AppPrefs {
+    private const val PREFS_NAME = "dizdar_dosya_prefs"
+    private const val KEY_SHOW_HIDDEN = "show_hidden_files"
+    private const val KEY_FAVORITES = "favorite_paths"
+
+    fun loadShowHidden(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHOW_HIDDEN, false)
+    }
+
+    fun saveShowHidden(context: Context, show: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SHOW_HIDDEN, show)
+            .apply()
+    }
+
+    fun loadFavorites(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_FAVORITES, "")
+            .orEmpty()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+    }
+
+    fun saveFavorites(context: Context, paths: List<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FAVORITES, paths.distinct().joinToString("\n"))
+            .apply()
+    }
+}
+
 class AppStrings(val lang: AppLang) {
     private fun s(tr: String, en: String): String = if (lang == AppLang.TR) tr else en
 
@@ -242,6 +274,82 @@ class AppStrings(val lang: AppLang) {
     val downloadingUpdate get() = s("Güncelleme indiriliyor...", "Downloading update...")
     val updateDownloadFailed get() = s("APK indirilemedi. GitHub sayfasından indirebilirsiniz.", "Could not download APK. You can download it from GitHub.")
     val laterBtn get() = s("Daha Sonra", "Later")
+
+    // Navigation & Responsive UI
+    val menuBtn get() = s("☰ Menü", "☰ Menu")
+    val navMenuTitle get() = s("MENÜ", "MENU")
+    val copyUrlBtn get() = s("📋 Kopyala", "📋 Copy")
+    val urlCopiedMsg get() = s("Adres panoya kopyalandı.", "URL copied to clipboard.")
+
+    // Search, Sort & Hidden Files
+    val searchBtn get() = s("🔍 Ara", "🔍 Search")
+    val searchPlaceholder get() = s("Dosya veya klasör ara...", "Search files or folders...")
+    val searchSubfolders get() = s("Alt Klasörler", "Subfolders")
+    val searchNoResults get() = s("Aramayla eşleşen dosya bulunamadı.", "No files match your search.")
+    val sortAsc get() = "↑"
+    val sortDesc get() = "↓"
+    val hiddenOn get() = s("👁 Gizli: Açık", "👁 Hidden: On")
+    val hiddenOff get() = s("👁 Gizli: Kapalı", "👁 Hidden: Off")
+
+    // ZIP Compression
+    val compressZipBtn get() = s("🗜 ZIP Oluştur", "🗜 Create ZIP")
+    val zipShortBtn get() = s("🗜 ZIP", "🗜 ZIP")
+    val zipNameTitle get() = s("ZIP Arşivi Oluştur", "Create ZIP Archive")
+    val zipNameHint get() = s("Arşiv adı...", "Archive name...")
+    fun zipCreatedMsg(name: String) = s("ZIP oluşturuldu: $name", "ZIP created: $name")
+    fun zipCreateFailed(err: String?) = s("ZIP oluşturulamadı: ${err ?: ""}", "Could not create ZIP: ${err ?: ""}")
+
+    // Properties Dialog
+    val propertiesBtn get() = s("ℹ Özellikler", "ℹ Properties")
+    val propertiesTitle get() = s("ÖZELLİKLER", "PROPERTIES")
+    val propName get() = s("Ad", "Name")
+    val propPath get() = s("Konum", "Path")
+    val propType get() = s("Tür", "Type")
+    val propSize get() = s("Boyut", "Size")
+    fun propContents(files: Int, folders: Int) = s("$files dosya, $folders klasör", "$files files, $folders folders")
+    val propContentsLabel get() = s("İçerik", "Contents")
+    val propModified get() = s("Değiştirilme", "Modified")
+    val propPermissions get() = s("İzinler", "Permissions")
+    val copyPathBtn get() = s("📋 Yolu Kopyala", "📋 Copy Path")
+    val pathCopiedMsg get() = s("Yol panoya kopyalandı.", "Path copied to clipboard.")
+    val typeFolder get() = s("Klasör", "Folder")
+    val typeFile get() = s("Dosya", "File")
+
+    // Text Viewer
+    val openTextViewerBtn get() = s("📄 Metin Olarak Aç", "📄 Open as Text")
+    val textTruncatedNote get() = s(
+        "Dosya büyük olduğu için ilk 512 KB gösteriliyor.",
+        "Showing first 512 KB because the file is large."
+    )
+    val copyAllBtn get() = s("📋 Tümünü Kopyala", "📋 Copy All")
+    val copiedToClipboard get() = s("Panoya kopyalandı.", "Copied to clipboard.")
+    val textLoadError get() = s("Dosya metin olarak okunamadı.", "Could not read file as text.")
+
+    // Favorites
+    val favoritesSection get() = s("FAVORİLER", "FAVORITES")
+    val pinFavoriteBtn get() = s("⭐ Favorilere Ekle", "⭐ Pin to Favorites")
+    val unpinFavoriteBtn get() = s("☆ Favorilerden Çıkar", "☆ Remove Favorite")
+    val pinnedFavoriteMsg get() = s("Favorilere eklendi.", "Pinned to favorites.")
+    val unpinnedFavoriteMsg get() = s("Favorilerden çıkarıldı.", "Removed from favorites.")
+
+    // Confirmations
+    val confirmDeleteTitle get() = s("KALICI SİLME ONAYI", "CONFIRM PERMANENT DELETE")
+    fun confirmPermDeleteMsg(name: String) = s(
+        "\"$name\" kalıcı olarak silinecek ve geri alınamayacak. Devam edilsin mi?",
+        "\"$name\" will be permanently deleted and cannot be undone. Continue?"
+    )
+    fun confirmEmptyTrashMsg(count: Int) = s(
+        "Geri dönüşüm kutusundaki $count öğe kalıcı olarak silinecek. Devam edilsin mi?",
+        "$count item(s) in the recycle bin will be permanently deleted. Continue?"
+    )
+    val confirmDeleteBtn get() = s("Kalıcı Sil", "Delete")
+
+    // Image Viewer
+    val zoomResetBtn get() = "1x"
+    fun imageSwipeHint(idx: Int, total: Int) = s(
+        "${idx + 1} / $total  •  Kaydır veya Sol/Sağ",
+        "${idx + 1} / $total  •  Swipe or Left/Right"
+    )
 
     fun categoryLabel(id: String): String = when (id) {
         "images" -> images

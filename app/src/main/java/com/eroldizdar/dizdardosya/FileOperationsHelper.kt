@@ -7,7 +7,21 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+data class FileProperties(
+    val name: String,
+    val path: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val fileCount: Int,
+    val folderCount: Int,
+    val lastModified: Long,
+    val canRead: Boolean,
+    val canWrite: Boolean
+)
 
 data class TrashEntry(
     val trashFile: File,
@@ -218,6 +232,168 @@ object FileOperationsHelper {
                 }
             }
             Result.success(outFolder)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun zipFiles(files: List<File>, destDir: File, archiveName: String): Result<File> {
+        return try {
+            val validSources = files.filter { it.exists() }
+            if (validSources.isEmpty()) {
+                return Result.failure(IllegalArgumentException("No files selected"))
+            }
+            val cleaned = archiveName.trim()
+                .replace('/', '_')
+                .replace('\\', '_')
+                .replace("..", "_")
+                .ifBlank { "archive" }
+            val finalName = if (cleaned.lowercase(Locale.ROOT).endsWith(".zip")) cleaned else "$cleaned.zip"
+            destDir.mkdirs()
+            val outZip = resolveNonCollidingTarget(File(destDir, finalName))
+            val outZipCanon = outZip.canonicalPath
+            val buf = ByteArray(16 * 1024)
+
+            ZipOutputStream(FileOutputStream(outZip)).use { zos ->
+                fun writeEntry(file: File, entryPath: String) {
+                    val canon = runCatching { file.canonicalPath }.getOrNull() ?: return
+                    if (canon == outZipCanon) return
+                    if (file.isDirectory) {
+                        val dirEntryName = if (entryPath.endsWith("/")) entryPath else "$entryPath/"
+                        val children = file.listFiles() ?: emptyArray()
+                        if (children.isEmpty()) {
+                            zos.putNextEntry(ZipEntry(dirEntryName))
+                            zos.closeEntry()
+                        } else {
+                            for (child in children) {
+                                writeEntry(child, "$dirEntryName${child.name}")
+                            }
+                        }
+                    } else if (file.isFile) {
+                        zos.putNextEntry(ZipEntry(entryPath))
+                        FileInputStream(file).use { fis ->
+                            var len: Int
+                            while (fis.read(buf).also { len = it } > 0) {
+                                zos.write(buf, 0, len)
+                            }
+                        }
+                        zos.closeEntry()
+                    }
+                }
+                for (src in validSources) {
+                    writeEntry(src, src.name)
+                }
+            }
+            Result.success(outZip)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun searchFiles(
+        rootDir: File,
+        query: String,
+        includeHidden: Boolean,
+        maxDepth: Int = 6,
+        limit: Int = 300
+    ): List<File> {
+        val needle = query.trim().lowercase(Locale.getDefault())
+        if (needle.isEmpty()) return emptyList()
+        val results = mutableListOf<File>()
+        val visited = HashSet<String>()
+
+        fun walk(dir: File, depth: Int) {
+            if (depth > maxDepth || results.size >= limit || !dir.exists() || !dir.isDirectory || !dir.canRead()) return
+            val canon = runCatching { dir.canonicalPath }.getOrNull() ?: return
+            if (!visited.add(canon)) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (results.size >= limit) return
+                val name = child.name
+                if (name == ".DizdarTrash") continue
+                if (!includeHidden && name.startsWith(".")) continue
+                if (name.lowercase(Locale.getDefault()).contains(needle)) {
+                    results.add(child)
+                }
+                if (child.isDirectory) {
+                    walk(child, depth + 1)
+                }
+            }
+        }
+        walk(rootDir, 0)
+        return results.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.getDefault()) })
+    }
+
+    fun computeProperties(file: File, maxDepth: Int = 10): FileProperties {
+        if (!file.isDirectory) {
+            return FileProperties(
+                name = file.name,
+                path = file.absolutePath,
+                isDirectory = false,
+                sizeBytes = file.length().coerceAtLeast(0L),
+                fileCount = if (file.isFile) 1 else 0,
+                folderCount = 0,
+                lastModified = file.lastModified(),
+                canRead = file.canRead(),
+                canWrite = file.canWrite()
+            )
+        }
+        var totalBytes = 0L
+        var fileCount = 0
+        var folderCount = 0
+        val visited = HashSet<String>()
+
+        fun walk(dir: File, depth: Int) {
+            if (depth > maxDepth || !dir.exists() || !dir.isDirectory || !dir.canRead()) return
+            val canon = runCatching { dir.canonicalPath }.getOrNull() ?: return
+            if (!visited.add(canon)) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (child.isDirectory) {
+                    folderCount++
+                    walk(child, depth + 1)
+                } else if (child.isFile) {
+                    fileCount++
+                    totalBytes += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        walk(file, 0)
+        return FileProperties(
+            name = file.name,
+            path = file.absolutePath,
+            isDirectory = true,
+            sizeBytes = totalBytes,
+            fileCount = fileCount,
+            folderCount = folderCount,
+            lastModified = file.lastModified(),
+            canRead = file.canRead(),
+            canWrite = file.canWrite()
+        )
+    }
+
+    fun readTextPreview(file: File, maxBytes: Int = 512 * 1024): Result<Pair<String, Boolean>> {
+        return try {
+            FileInputStream(file).use { fis ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                var totalRead = 0
+                var truncated = false
+                while (true) {
+                    val remaining = maxBytes - totalRead
+                    if (remaining <= 0) {
+                        val probe = fis.read()
+                        if (probe != -1) truncated = true
+                        break
+                    }
+                    val toRead = minOf(buf.size, remaining)
+                    val len = fis.read(buf, 0, toRead)
+                    if (len <= 0) break
+                    out.write(buf, 0, len)
+                    totalRead += len
+                }
+                Result.success(out.toString(Charsets.UTF_8.name()) to truncated)
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }

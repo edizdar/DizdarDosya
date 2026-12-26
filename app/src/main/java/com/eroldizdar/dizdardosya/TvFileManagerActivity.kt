@@ -2,6 +2,9 @@ package com.eroldizdar.dizdardosya
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -13,6 +16,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.LruCache
@@ -21,15 +25,23 @@ import android.view.KeyEvent
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -45,19 +57,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
@@ -69,11 +86,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 
 class TvFileManagerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             DizdarDosyaTheme {
                 TvFileManagerScreen(onClose = { finishAndRemoveTask() })
@@ -156,7 +179,14 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
     var isSelectionMode by remember { mutableStateOf(false) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sortMode by remember { mutableStateOf(FileSortMode.NAME) }
+    var sortAscending by remember { mutableStateOf(true) }
+    var showHiddenFiles by remember { mutableStateOf(AppPrefs.loadShowHidden(context)) }
+    var favorites by remember { mutableStateOf(AppPrefs.loadFavorites(context)) }
     var isGridView by remember { mutableStateOf(false) }
+
+    var isSearchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchRecursive by remember { mutableStateOf(false) }
 
     var clipboardFiles by remember { mutableStateOf<List<File>>(emptyList()) }
     var clipboardMode by remember { mutableStateOf<ClipboardMode?>(null) }
@@ -164,9 +194,38 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
 
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renamingFile by remember { mutableStateOf<File?>(null) }
+    var propertiesTarget by remember { mutableStateOf<File?>(null) }
+    var zipTargetFiles by remember { mutableStateOf<List<File>?>(null) }
+    var confirmPermDeleteFile by remember { mutableStateOf<File?>(null) }
+    var confirmEmptyTrash by remember { mutableStateOf(false) }
+    var showNavDrawer by remember { mutableStateOf(false) }
     var showCloudDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var previewImageFile by remember { mutableStateOf<File?>(null) }
+    var textPreviewFile by remember { mutableStateOf<File?>(null) }
+
+    fun copyToClipboard(label: String, text: String, toastMessage: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+    }
+
+    fun toggleFavorite(dir: File) {
+        val path = dir.absolutePath
+        val exists = favorites.contains(path)
+        favorites = if (exists) favorites - path else favorites + path
+        AppPrefs.saveFavorites(context, favorites)
+        Toast.makeText(
+            context,
+            if (exists) strings.unpinnedFavoriteMsg else strings.pinnedFavoriteMsg,
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun toggleHiddenFiles() {
+        showHiddenFiles = !showHiddenFiles
+        AppPrefs.saveShowHidden(context, showHiddenFiles)
+    }
 
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
@@ -281,8 +340,16 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         storageRoots.associate { (_, path) -> path to FileOperationsHelper.getStorageSummary(path) }
     }
     val internalSummary = storageSummaries[internalRoot.absolutePath].orEmpty()
+    val internalUsageFraction = remember(internalRoot, refreshTrigger) {
+        runCatching {
+            val st = StatFs(internalRoot.absolutePath)
+            val total = st.blockCountLong * st.blockSizeLong
+            val avail = st.availableBlocksLong * st.blockSizeLong
+            if (total > 0L) ((total - avail).toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+        }.getOrDefault(0f)
+    }
 
-    LaunchedEffect(activeView, currentDir, activeCategory, sortMode, refreshTrigger) {
+    LaunchedEffect(activeView, currentDir, activeCategory, sortMode, sortAscending, showHiddenFiles, searchQuery, searchRecursive, refreshTrigger) {
         when (activeView) {
             FileManagerView.ANALYSIS -> {
                 isScanning = true
@@ -297,30 +364,58 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
             }
             FileManagerView.BROWSER -> {
                 val cat = activeCategory
+                val query = searchQuery.trim()
                 if (cat != null) {
                     isScanning = true
                     entries = withContext(Dispatchers.IO) {
                         val roots = storageRoots.map { File(it.second) }
-                        if (cat == QuickCategory.ANALYSIS) {
+                        val found = if (cat == QuickCategory.ANALYSIS) {
                             FileOperationsHelper.findLargestFiles(roots)
                         } else {
                             FileOperationsHelper.scanStorageByExtensions(roots, cat.extensions)
                         }
+                        if (query.isNotEmpty()) {
+                            found.filter { it.name.contains(query, ignoreCase = true) }
+                        } else {
+                            found
+                        }
+                    }
+                    isScanning = false
+                } else if (searchRecursive && query.isNotEmpty()) {
+                    isScanning = true
+                    entries = withContext(Dispatchers.IO) {
+                        FileOperationsHelper.searchFiles(currentDir, query, includeHidden = showHiddenFiles)
                     }
                     isScanning = false
                 } else {
                     isScanning = false
                     entries = withContext(Dispatchers.IO) {
                         val raw = try {
-                            (currentDir.listFiles() ?: emptyArray()).filter { !it.name.startsWith(".") }
+                            (currentDir.listFiles() ?: emptyArray()).filter {
+                                (showHiddenFiles || !it.name.startsWith(".")) &&
+                                    (query.isEmpty() || it.name.contains(query, ignoreCase = true))
+                            }
                         } catch (_: Exception) {
                             emptyList()
                         }
-                        when (sortMode) {
-                            FileSortMode.NAME -> raw.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
-                            FileSortMode.SIZE -> raw.sortedWith(compareByDescending<File> { it.isDirectory }.thenByDescending { it.length() })
-                            FileSortMode.DATE -> raw.sortedWith(compareByDescending<File> { it.isDirectory }.thenByDescending { it.lastModified() })
+                        val comparator = when (sortMode) {
+                            FileSortMode.NAME -> if (sortAscending) {
+                                compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
+                            } else {
+                                compareByDescending<File> { it.isDirectory }.thenByDescending { it.name.lowercase() }
+                            }
+                            FileSortMode.SIZE -> if (sortAscending) {
+                                compareByDescending<File> { it.isDirectory }.thenBy { it.length() }
+                            } else {
+                                compareByDescending<File> { it.isDirectory }.thenByDescending { it.length() }
+                            }
+                            FileSortMode.DATE -> if (sortAscending) {
+                                compareByDescending<File> { it.isDirectory }.thenBy { it.lastModified() }
+                            } else {
+                                compareByDescending<File> { it.isDirectory }.thenByDescending { it.lastModified() }
+                            }
                         }
+                        raw.sortedWith(comparator)
                     }
                 }
             }
@@ -346,6 +441,10 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         }
         isSelectionMode = false
         selectedPaths = emptySet()
+        showNavDrawer = false
+        isSearchOpen = false
+        searchQuery = ""
+        searchRecursive = false
         activeView = view
         activeCategory = category
         currentDir = dir
@@ -356,6 +455,10 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         navStack.clear()
         isSelectionMode = false
         selectedPaths = emptySet()
+        showNavDrawer = false
+        isSearchOpen = false
+        searchQuery = ""
+        searchRecursive = false
         activeCategory = null
         activeView = FileManagerView.DASHBOARD
     }
@@ -363,7 +466,13 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
     fun navigateBack() {
         when {
             previewImageFile != null -> previewImageFile = null
+            textPreviewFile != null -> textPreviewFile = null
+            confirmPermDeleteFile != null -> confirmPermDeleteFile = null
+            confirmEmptyTrash -> confirmEmptyTrash = false
+            zipTargetFiles != null -> zipTargetFiles = null
+            propertiesTarget != null -> propertiesTarget = null
             selectedFileForMenu != null -> selectedFileForMenu = null
+            showNavDrawer -> showNavDrawer = false
             showNewFolderDialog -> showNewFolderDialog = false
             renamingFile != null -> renamingFile = null
             showCloudDialog -> showCloudDialog = false
@@ -372,6 +481,11 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
             isSelectionMode -> {
                 isSelectionMode = false
                 selectedPaths = emptySet()
+            }
+            isSearchOpen -> {
+                isSearchOpen = false
+                searchQuery = ""
+                searchRecursive = false
             }
             navStack.isNotEmpty() -> {
                 val prev = navStack.removeAt(navStack.lastIndex)
@@ -397,6 +511,10 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         }
         if (!forceExternal && ext in IMAGE_EXTENSIONS) {
             previewImageFile = file
+            return
+        }
+        if (!forceExternal && ext in TEXT_PREVIEW_EXTENSIONS) {
+            textPreviewFile = file
             return
         }
         try {
@@ -526,21 +644,219 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         selectedPaths = if (selectedPaths.contains(p)) selectedPaths - p else selectedPaths + p
     }
 
+    val favoriteDirs = remember(favorites) {
+        favorites.map { File(it) }.filter { it.exists() && it.isDirectory }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(Color(0xFF0A1024), Color(0xFF050814))))
+            .safeDrawingPadding()
     ) {
-        val isWideScreen = maxWidth >= 700.dp
-        val dashboardCols = when {
-            maxWidth >= 820.dp -> 6
-            maxWidth >= 520.dp -> 4
-            else -> 3
+        val isCompact = maxWidth < 600.dp
+        val isWideScreen = maxWidth >= 840.dp
+        val contentPaddingH = if (isWideScreen) 24.dp else if (isCompact) 12.dp else 16.dp
+        val dashboardTileMin = when {
+            isWideScreen -> 132.dp
+            isCompact -> 96.dp
+            else -> 112.dp
         }
-        val browserGridCols = when {
-            maxWidth >= 780.dp -> 4
-            maxWidth >= 500.dp -> 3
-            else -> 2
+        val browserGridMin = when {
+            isWideScreen -> 168.dp
+            isCompact -> 132.dp
+            else -> 148.dp
+        }
+
+        fun openAllFilesPermissionSettings() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = "package:${context.packageName}".toUri()
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+            } else {
+                legacyPermissionLauncher.launch(
+                    arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                )
+            }
+        }
+
+        @Composable
+        fun NavigationMenuContent(modifier: Modifier = Modifier) {
+            LazyColumn(
+                contentPadding = PaddingValues(10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = modifier
+            ) {
+                item {
+                    FileActionButton(
+                        text = strings.home,
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = activeView == FileManagerView.DASHBOARD,
+                        centerContent = false,
+                        onClick = { goHomeDashboard() }
+                    )
+                }
+                item {
+                    Text(
+                        text = strings.storageSection,
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
+                    )
+                }
+                items(storageRoots.size) { i ->
+                    val (label, path) = storageRoots[i]
+                    val isActive = activeView == FileManagerView.BROWSER && activeCategory == null && currentDir.absolutePath == path
+                    FileActionButton(
+                        text = "💾 $label",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = isActive,
+                        centerContent = false,
+                        onClick = { navigateTo(FileManagerView.BROWSER, category = null, dir = File(path)) }
+                    )
+                }
+                if (favoriteDirs.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = strings.favoritesSection,
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(favoriteDirs.size) { i ->
+                        val favDir = favoriteDirs[i]
+                        val isActive = activeView == FileManagerView.BROWSER && activeCategory == null && currentDir.absolutePath == favDir.absolutePath
+                        FileActionButton(
+                            text = "⭐ ${favDir.name.ifBlank { favDir.absolutePath }}",
+                            modifier = Modifier.fillMaxWidth(),
+                            highlight = isActive,
+                            centerContent = false,
+                            onClick = { navigateTo(FileManagerView.BROWSER, category = null, dir = favDir) }
+                        )
+                    }
+                }
+                item {
+                    Text(
+                        text = strings.categoriesSection,
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
+                    )
+                }
+                val sideCategories = listOf(
+                    "🖼 ${strings.images}" to QuickCategory.IMAGES,
+                    "🎬 ${strings.videos}" to QuickCategory.VIDEOS,
+                    "🎵 ${strings.music}" to QuickCategory.MUSIC,
+                    "📄 ${strings.documents}" to QuickCategory.DOCUMENTS,
+                    "🗜 ${strings.archives}" to QuickCategory.ARCHIVES,
+                    "📦 ${strings.allApks}" to QuickCategory.APKS
+                )
+                items(sideCategories.size) { i ->
+                    val (label, cat) = sideCategories[i]
+                    val isActive = activeView == FileManagerView.BROWSER && activeCategory == cat
+                    FileActionButton(
+                        text = label,
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = isActive,
+                        centerContent = false,
+                        onClick = {
+                            navigateTo(
+                                FileManagerView.BROWSER,
+                                category = cat,
+                                grid = if (cat == QuickCategory.IMAGES) true else isGridView
+                            )
+                        }
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = "📊 ${strings.analysis}",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = activeView == FileManagerView.ANALYSIS,
+                        centerContent = false,
+                        onClick = { navigateTo(FileManagerView.ANALYSIS) }
+                    )
+                }
+                item {
+                    val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) ?: internalRoot
+                    val isActive = activeView == FileManagerView.BROWSER && activeCategory == null && currentDir.absolutePath == dl.absolutePath
+                    FileActionButton(
+                        text = "⬇ ${strings.downloads}",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = isActive,
+                        centerContent = false,
+                        onClick = {
+                            if (!dl.exists()) dl.mkdirs()
+                            navigateTo(FileManagerView.BROWSER, category = null, dir = dl)
+                        }
+                    )
+                }
+                item {
+                    Text(
+                        text = strings.toolsSection,
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = "📡 Web & FTP",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = activeView == FileManagerView.REMOTE,
+                        centerContent = false,
+                        onClick = { navigateTo(FileManagerView.REMOTE) }
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = "📶 ${strings.bluetooth}",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = activeView == FileManagerView.BLUETOOTH,
+                        centerContent = false,
+                        onClick = { navigateTo(FileManagerView.BLUETOOTH) }
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = "☁ ${strings.cloudDrive}",
+                        modifier = Modifier.fillMaxWidth(),
+                        centerContent = false,
+                        onClick = {
+                            showNavDrawer = false
+                            showCloudDialog = true
+                        }
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = "🗑 ${strings.recycleBin}",
+                        modifier = Modifier.fillMaxWidth(),
+                        highlight = activeView == FileManagerView.TRASH,
+                        centerContent = false,
+                        onClick = { navigateTo(FileManagerView.TRASH) }
+                    )
+                }
+                item {
+                    FileActionButton(
+                        text = strings.about,
+                        modifier = Modifier.fillMaxWidth(),
+                        centerContent = false,
+                        onClick = {
+                            showNavDrawer = false
+                            showAboutDialog = true
+                        }
+                    )
+                }
+            }
         }
 
         if (activeView == FileManagerView.DASHBOARD) {
@@ -595,103 +911,191 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                 add(DashboardTile("trash", strings.recycleBin, strings.recycleBinSubtitle, "🗑", Color(0xFF90A4AE)) {
                     navigateTo(FileManagerView.TRASH)
                 })
+                favoriteDirs.forEach { favDir ->
+                    add(
+                        DashboardTile(
+                            id = "fav_${favDir.absolutePath}",
+                            title = favDir.name.ifBlank { favDir.absolutePath },
+                            subtitle = strings.favoritesSection,
+                            icon = "⭐",
+                            accent = Color(0xFFFFD54F)
+                        ) {
+                            navigateTo(FileManagerView.BROWSER, category = null, dir = favDir)
+                        }
+                    )
+                }
             }
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = if (isWideScreen) 28.dp else 14.dp, vertical = 12.dp)
+                    .padding(horizontal = contentPaddingH, vertical = 10.dp)
             ) {
-                // Dashboard Header
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_launcher),
-                            contentDescription = strings.appTitle,
-                            modifier = Modifier.size(34.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    text = strings.appTitle,
-                                    color = AccentCyan,
-                                    fontWeight = FontWeight.Black,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = "v${BuildConfig.VERSION_NAME}",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                // Dashboard Header (Adaptive for Phone / Tablet / TV)
+                if (isWideScreen) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_launcher),
+                                contentDescription = strings.appTitle,
+                                modifier = Modifier.size(38.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = strings.appTitle,
+                                        color = AccentCyan,
+                                        fontWeight = FontWeight.Black,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = "v${BuildConfig.VERSION_NAME}",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                if (internalSummary.isNotBlank()) {
+                                    Text(
+                                        text = "${strings.internalStorage}: $internalSummary",
+                                        color = TextSecondary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
-                            if (internalSummary.isNotBlank()) {
-                                Text(
-                                    text = "${strings.internalStorage}: $internalSummary",
-                                    color = TextSecondary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (availableUpdate != null) {
+                                FileActionButton(text = strings.updateBadge, highlight = true, onClick = { showUpdateDialog = true })
                             }
+                            if (!hasStoragePermission) {
+                                FileActionButton(text = strings.grantAllFilesPermission, highlight = true, onClick = { openAllFilesPermissionSettings() })
+                            }
+                            FileActionButton(
+                                text = if (appLang == AppLang.TR) "TR | EN" else "EN | TR",
+                                onClick = { switchLanguage(if (appLang == AppLang.TR) AppLang.EN else AppLang.TR) }
+                            )
+                            FileActionButton(text = strings.about, onClick = { showAboutDialog = true })
+                            FileActionButton(text = strings.close, onClick = onClose)
                         }
                     }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (availableUpdate != null) {
-                            FileActionButton(
-                                text = strings.updateBadge,
-                                highlight = true,
-                                onClick = { showUpdateDialog = true }
-                            )
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_launcher),
+                                    contentDescription = strings.appTitle,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = strings.appTitle,
+                                        color = AccentCyan,
+                                        fontWeight = FontWeight.Black,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "v${BuildConfig.VERSION_NAME}",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FileActionButton(
+                                    text = if (appLang == AppLang.TR) "TR | EN" else "EN | TR",
+                                    onClick = { switchLanguage(if (appLang == AppLang.TR) AppLang.EN else AppLang.TR) }
+                                )
+                                FileActionButton(text = "ℹ", onClick = { showAboutDialog = true })
+                            }
                         }
+
+                        if (internalSummary.isNotBlank()) {
+                            Surface(
+                                onClick = { navigateTo(FileManagerView.BROWSER, category = null, dir = internalRoot) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF121A30),
+                                border = BorderStroke(1.dp, Color(0x28FFFFFF)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "💾 ${strings.internalStorage}",
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = internalSummary,
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(Color(0x28FFFFFF))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .fillMaxWidth(internalUsageFraction)
+                                                .background(if (internalUsageFraction > 0.85f) Color(0xFFFF5252) else AccentCyan)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         if (!hasStoragePermission) {
                             FileActionButton(
                                 text = strings.grantAllFilesPermission,
                                 highlight = true,
-                                onClick = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        runCatching {
-                                            context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                                                data = "package:${context.packageName}".toUri()
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            })
-                                        }
-                                    } else {
-                                        legacyPermissionLauncher.launch(
-                                            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                        )
-                                    }
-                                }
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { openAllFilesPermissionSettings() }
                             )
                         }
-                        FileActionButton(
-                            text = if (appLang == AppLang.TR) "TR | EN" else "EN | TR",
-                            onClick = {
-                                switchLanguage(if (appLang == AppLang.TR) AppLang.EN else AppLang.TR)
-                            }
-                        )
-                        FileActionButton(
-                            text = strings.about,
-                            onClick = { showAboutDialog = true }
-                        )
-                        FileActionButton(
-                            text = strings.close,
-                            onClick = onClose
-                        )
+                        if (availableUpdate != null) {
+                            FileActionButton(
+                                text = "${strings.updateBadge} (${availableUpdate?.latestVersion.orEmpty()})",
+                                highlight = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { showUpdateDialog = true }
+                            )
+                        }
                     }
                 }
 
-                // Responsive Dashboard Grid
+                // Responsive Dashboard Grid (adapts to every phone, foldable, tablet, and TV width)
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(dashboardCols),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    columns = GridCells.Adaptive(minSize = dashboardTileMin),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp),
                     modifier = Modifier.fillMaxWidth().weight(1f)
                 ) {
                     items(tiles.size, key = { tiles[it].id }) { idx ->
@@ -719,12 +1123,12 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                     Text(text = tile.icon, fontSize = if (isWideScreen) 38.sp else 32.sp)
                                 }
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(5.dp))
                             Text(
                                 text = tile.title,
                                 color = if (isFocused) AccentCyan else TextPrimary,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
+                                fontSize = if (isCompact) 11.5.sp else 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 textAlign = TextAlign.Center
@@ -761,149 +1165,14 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
             }
         } else {
             Row(modifier = Modifier.fillMaxSize()) {
-                // Persistent Left Sidebar on wide screens (TV / Tablet / Landscape)
+                // Persistent Left Sidebar on wide screens (TV / Large Tablet / Landscape Tablet)
                 if (isWideScreen) {
                     Surface(
                         color = Color(0xE0070B18),
                         border = BorderStroke(1.dp, Color(0x18FFFFFF)),
-                        modifier = Modifier.width(196.dp).fillMaxHeight()
+                        modifier = Modifier.width(204.dp).fillMaxHeight()
                     ) {
-                        LazyColumn(
-                            contentPadding = PaddingValues(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            item {
-                                FileActionButton(
-                                    text = strings.home,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = true,
-                                    onClick = { goHomeDashboard() }
-                                )
-                            }
-                            item {
-                                Text(
-                                    text = strings.storageSection,
-                                    color = TextSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
-                                )
-                            }
-                            items(storageRoots.size) { i ->
-                                val (label, path) = storageRoots[i]
-                                val isActive = activeView == FileManagerView.BROWSER && activeCategory == null && currentDir.absolutePath.startsWith(path)
-                                FileActionButton(
-                                    text = "💾 $label",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = isActive,
-                                    onClick = {
-                                        navigateTo(FileManagerView.BROWSER, category = null, dir = File(path))
-                                    }
-                                )
-                            }
-                            item {
-                                Text(
-                                    text = strings.categoriesSection,
-                                    color = TextSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
-                                )
-                            }
-                            val sideCategories = listOf(
-                                "🖼 ${strings.images}" to QuickCategory.IMAGES,
-                                "🎬 ${strings.videos}" to QuickCategory.VIDEOS,
-                                "🎵 ${strings.music}" to QuickCategory.MUSIC,
-                                "📄 ${strings.documents}" to QuickCategory.DOCUMENTS,
-                                "🗜 ${strings.archives}" to QuickCategory.ARCHIVES,
-                                "📦 ${strings.allApks}" to QuickCategory.APKS
-                            )
-                            items(sideCategories.size) { i ->
-                                val (label, cat) = sideCategories[i]
-                                val isActive = activeView == FileManagerView.BROWSER && activeCategory == cat
-                                FileActionButton(
-                                    text = label,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = isActive,
-                                    onClick = {
-                                        navigateTo(
-                                            FileManagerView.BROWSER,
-                                            category = cat,
-                                            grid = if (cat == QuickCategory.IMAGES) true else isGridView
-                                        )
-                                    }
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = "📊 ${strings.analysis}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = activeView == FileManagerView.ANALYSIS,
-                                    onClick = { navigateTo(FileManagerView.ANALYSIS) }
-                                )
-                            }
-                            item {
-                                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) ?: internalRoot
-                                val isActive = activeView == FileManagerView.BROWSER && activeCategory == null && currentDir.absolutePath == dl.absolutePath
-                                FileActionButton(
-                                    text = "⬇ ${strings.downloads}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = isActive,
-                                    onClick = {
-                                        if (!dl.exists()) dl.mkdirs()
-                                        navigateTo(FileManagerView.BROWSER, category = null, dir = dl)
-                                    }
-                                )
-                            }
-                            item {
-                                Text(
-                                    text = strings.toolsSection,
-                                    color = TextSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(top = 6.dp, start = 4.dp, bottom = 2.dp)
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = "📡 Web & FTP",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = activeView == FileManagerView.REMOTE,
-                                    onClick = { navigateTo(FileManagerView.REMOTE) }
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = "📶 ${strings.bluetooth}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = activeView == FileManagerView.BLUETOOTH,
-                                    onClick = { navigateTo(FileManagerView.BLUETOOTH) }
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = "☁ ${strings.cloudDrive}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = { showCloudDialog = true }
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = "🗑 ${strings.recycleBin}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    highlight = activeView == FileManagerView.TRASH,
-                                    onClick = { navigateTo(FileManagerView.TRASH) }
-                                )
-                            }
-                            item {
-                                FileActionButton(
-                                    text = strings.about,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = { showAboutDialog = true }
-                                )
-                            }
-                        }
+                        NavigationMenuContent(modifier = Modifier.fillMaxSize())
                     }
                 }
 
@@ -925,16 +1194,22 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        strings.analysisTitle,
-                                        color = AccentCyan,
-                                        fontWeight = FontWeight.Black,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        FileActionButton(text = strings.refresh, onClick = { refreshTrigger++ })
-                                        FileActionButton(text = strings.home, highlight = true, onClick = { goHomeDashboard() })
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                        if (!isWideScreen) {
+                                            FileActionButton(text = "☰", onClick = { showNavDrawer = true })
+                                        }
+                                        Text(
+                                            strings.analysisTitle,
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.Black,
+                                            style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        FileActionButton(text = if (isCompact) "↻" else strings.refresh, onClick = { refreshTrigger++ })
+                                        FileActionButton(text = if (isCompact) "⌂" else strings.home, highlight = true, onClick = { goHomeDashboard() })
                                     }
                                 }
 
@@ -949,45 +1224,6 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                 } else {
                                     val usedFraction = if (report.totalBytes > 0L) (report.usedBytes.toFloat() / report.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
                                     val usedPct = (usedFraction * 100).toInt()
-
-                                    // Disk Usage Summary Card
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = Color(0xFF121A30),
-                                        border = BorderStroke(1.dp, Color(0x28FFFFFF)),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                                Text(
-                                                    text = "${strings.usedLabel}: ${LocalWifiFileServer.formatBytes(report.usedBytes)} / ${LocalWifiFileServer.formatBytes(report.totalBytes)} ($usedPct%)",
-                                                    color = TextPrimary,
-                                                    fontWeight = FontWeight.Bold,
-                                                    style = MaterialTheme.typography.bodyMedium
-                                                )
-                                                Text(
-                                                    text = "${strings.freeLabel}: ${LocalWifiFileServer.formatBytes(report.freeBytes)}  •  ${report.scannedFilesCount} ${strings.fileUnit}",
-                                                    color = AccentCyan,
-                                                    style = MaterialTheme.typography.labelSmall
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(8.dp)
-                                                    .clip(RoundedCornerShape(4.dp))
-                                                    .background(Color(0x28FFFFFF))
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxHeight()
-                                                        .fillMaxWidth(usedFraction)
-                                                        .background(if (usedPct > 85) Color(0xFFFF5252) else AccentCyan)
-                                                )
-                                            }
-                                        }
-                                    }
-
                                     val catColors = mapOf(
                                         "images" to Color(0xFFFFAB40),
                                         "videos" to Color(0xFF29B6F6),
@@ -999,121 +1235,188 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                     )
 
                                     @Composable
-                                    fun CategoryBreakdownSection(sectionModifier: Modifier) {
-                                        Column(modifier = sectionModifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(strings.categoryBreakdown, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
-                                                items(report.categories.size) { idx ->
-                                                    val cat = report.categories[idx]
-                                                    val frac = if (report.scannedTotalBytes > 0L) (cat.totalBytes.toFloat() / report.scannedTotalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                                                    val accent = catColors[cat.id] ?: AccentCyan
-                                                    var isFocused by remember { mutableStateOf(false) }
-                                                    Surface(
-                                                        onClick = {
-                                                            val targetCat = when (cat.id) {
-                                                                "images" -> QuickCategory.IMAGES
-                                                                "videos" -> QuickCategory.VIDEOS
-                                                                "music" -> QuickCategory.MUSIC
-                                                                "docs" -> QuickCategory.DOCUMENTS
-                                                                "zip" -> QuickCategory.ARCHIVES
-                                                                "apks" -> QuickCategory.APKS
-                                                                else -> null
-                                                            }
-                                                            if (targetCat != null) {
-                                                                navigateTo(
-                                                                    FileManagerView.BROWSER,
-                                                                    category = targetCat,
-                                                                    grid = if (targetCat == QuickCategory.IMAGES) true else isGridView
-                                                                )
-                                                            } else {
-                                                                navigateTo(FileManagerView.BROWSER, category = null, dir = internalRoot)
-                                                            }
-                                                        },
-                                                        modifier = Modifier.fillMaxWidth().onFocusChanged { isFocused = it.isFocused },
-                                                        shape = RoundedCornerShape(10.dp),
-                                                        color = if (isFocused) CardBgFocused else SearchBarBg,
-                                                        border = BorderStroke(if (isFocused) 1.5.dp else 1.dp, if (isFocused) AccentCyan else Color(0x18FFFFFF))
-                                                    ) {
-                                                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                                                Text("${cat.icon} ${strings.categoryLabel(cat.id)}", color = if (isFocused) AccentCyan else TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
-                                                                Text("${cat.fileCount} ${strings.fileUnit}  •  ${LocalWifiFileServer.formatBytes(cat.totalBytes)}", color = accent, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
-                                                            }
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .height(4.dp)
-                                                                    .clip(RoundedCornerShape(2.dp))
-                                                                    .background(Color(0x22FFFFFF))
-                                                            ) {
-                                                                Box(
-                                                                    modifier = Modifier
-                                                                        .fillMaxHeight()
-                                                                        .fillMaxWidth(frac)
-                                                                        .background(accent)
-                                                                )
-                                                            }
-                                                        }
+                                    fun SummaryCard() {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = Color(0xFF121A30),
+                                            border = BorderStroke(1.dp, Color(0x28FFFFFF)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                if (isCompact) {
+                                                    Text(
+                                                        text = "${strings.usedLabel}: ${LocalWifiFileServer.formatBytes(report.usedBytes)} / ${LocalWifiFileServer.formatBytes(report.totalBytes)} ($usedPct%)",
+                                                        color = TextPrimary,
+                                                        fontWeight = FontWeight.Bold,
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                    Text(
+                                                        text = "${strings.freeLabel}: ${LocalWifiFileServer.formatBytes(report.freeBytes)}  •  ${report.scannedFilesCount} ${strings.fileUnit}",
+                                                        color = AccentCyan,
+                                                        style = MaterialTheme.typography.labelSmall
+                                                    )
+                                                } else {
+                                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                        Text(
+                                                            text = "${strings.usedLabel}: ${LocalWifiFileServer.formatBytes(report.usedBytes)} / ${LocalWifiFileServer.formatBytes(report.totalBytes)} ($usedPct%)",
+                                                            color = TextPrimary,
+                                                            fontWeight = FontWeight.Bold,
+                                                            style = MaterialTheme.typography.bodyMedium
+                                                        )
+                                                        Text(
+                                                            text = "${strings.freeLabel}: ${LocalWifiFileServer.formatBytes(report.freeBytes)}  •  ${report.scannedFilesCount} ${strings.fileUnit}",
+                                                            color = AccentCyan,
+                                                            style = MaterialTheme.typography.labelSmall
+                                                        )
                                                     }
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(8.dp)
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(Color(0x28FFFFFF))
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxHeight()
+                                                            .fillMaxWidth(usedFraction)
+                                                            .background(if (usedPct > 85) Color(0xFFFF5252) else AccentCyan)
+                                                    )
                                                 }
                                             }
                                         }
                                     }
 
                                     @Composable
-                                    fun LargestFilesSection(sectionModifier: Modifier) {
-                                        Column(modifier = sectionModifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text("${strings.largestFilesTitle} (${report.largestFiles.size})", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                            if (report.largestFiles.isEmpty()) {
-                                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                    Text(strings.noLargeFiles, color = TextSecondary)
+                                    fun CategoryItemCard(cat: StorageCategoryStat) {
+                                        val frac = if (report.scannedTotalBytes > 0L) (cat.totalBytes.toFloat() / report.scannedTotalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                                        val accent = catColors[cat.id] ?: AccentCyan
+                                        var isFocused by remember { mutableStateOf(false) }
+                                        Surface(
+                                            onClick = {
+                                                val targetCat = when (cat.id) {
+                                                    "images" -> QuickCategory.IMAGES
+                                                    "videos" -> QuickCategory.VIDEOS
+                                                    "music" -> QuickCategory.MUSIC
+                                                    "docs" -> QuickCategory.DOCUMENTS
+                                                    "zip" -> QuickCategory.ARCHIVES
+                                                    "apks" -> QuickCategory.APKS
+                                                    else -> null
                                                 }
-                                            } else {
-                                                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
-                                                    items(report.largestFiles.size, key = { report.largestFiles[it].absolutePath }) { idx ->
-                                                        val f = report.largestFiles[idx]
-                                                        var isFocused by remember { mutableStateOf(false) }
-                                                        Surface(
-                                                            onClick = { openFile(f) },
-                                                            modifier = Modifier.fillMaxWidth().onFocusChanged { isFocused = it.isFocused },
-                                                            shape = RoundedCornerShape(10.dp),
-                                                            color = if (isFocused) CardBgFocused else SearchBarBg,
-                                                            border = BorderStroke(if (isFocused) 1.5.dp else 1.dp, if (isFocused) AccentCyan else Color(0x18FFFFFF))
-                                                        ) {
-                                                            Row(
-                                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                                verticalAlignment = Alignment.CenterVertically
-                                                            ) {
-                                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                                                    Text(fileEmoji(f), fontSize = 16.sp)
-                                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                                    Column {
-                                                                        Text(f.name, color = if (isFocused) AccentCyan else TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                                        Text(f.parentFile?.name ?: "", color = TextSecondary, fontSize = 10.sp, maxLines = 1)
-                                                                    }
-                                                                }
-                                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                                    Text(LocalWifiFileServer.formatBytes(f.length()), color = Color(0xFFFFAB40), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
-                                                                    FileActionButton(text = "⋮", onClick = { selectedFileForMenu = f })
-                                                                }
-                                                            }
-                                                        }
+                                                if (targetCat != null) {
+                                                    navigateTo(
+                                                        FileManagerView.BROWSER,
+                                                        category = targetCat,
+                                                        grid = if (targetCat == QuickCategory.IMAGES) true else isGridView
+                                                    )
+                                                } else {
+                                                    navigateTo(FileManagerView.BROWSER, category = null, dir = internalRoot)
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth().onFocusChanged { isFocused = it.isFocused },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isFocused) CardBgFocused else SearchBarBg,
+                                            border = BorderStroke(if (isFocused) 1.5.dp else 1.dp, if (isFocused) AccentCyan else Color(0x18FFFFFF))
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                    Text("${cat.icon} ${strings.categoryLabel(cat.id)}", color = if (isFocused) AccentCyan else TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                                                    Text("${cat.fileCount} ${strings.fileUnit}  •  ${LocalWifiFileServer.formatBytes(cat.totalBytes)}", color = accent, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(4.dp)
+                                                        .clip(RoundedCornerShape(2.dp))
+                                                        .background(Color(0x22FFFFFF))
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxHeight()
+                                                            .fillMaxWidth(frac)
+                                                            .background(accent)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    @Composable
+                                    fun LargestFileItemCard(f: File) {
+                                        var isFocused by remember { mutableStateOf(false) }
+                                        Surface(
+                                            onClick = { openFile(f) },
+                                            modifier = Modifier.fillMaxWidth().onFocusChanged { isFocused = it.isFocused },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isFocused) CardBgFocused else SearchBarBg,
+                                            border = BorderStroke(if (isFocused) 1.5.dp else 1.dp, if (isFocused) AccentCyan else Color(0x18FFFFFF))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                    Text(fileEmoji(f), fontSize = 16.sp)
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Column {
+                                                        Text(f.name, color = if (isFocused) AccentCyan else TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        Text(f.parentFile?.name ?: "", color = TextSecondary, fontSize = 10.sp, maxLines = 1)
                                                     }
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text(LocalWifiFileServer.formatBytes(f.length()), color = Color(0xFFFFAB40), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
+                                                    FileActionButton(text = "⋮", onClick = { selectedFileForMenu = f })
                                                 }
                                             }
                                         }
                                     }
 
                                     if (isWideScreen) {
+                                        SummaryCard()
                                         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth().weight(1f)) {
-                                            CategoryBreakdownSection(Modifier.weight(1f).fillMaxHeight())
-                                            LargestFilesSection(Modifier.weight(1f).fillMaxHeight())
+                                            Column(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(strings.categoryBreakdown, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
+                                                    items(report.categories.size) { idx -> CategoryItemCard(report.categories[idx]) }
+                                                }
+                                            }
+                                            Column(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text("${strings.largestFilesTitle} (${report.largestFiles.size})", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                if (report.largestFiles.isEmpty()) {
+                                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Text(strings.noLargeFiles, color = TextSecondary)
+                                                    }
+                                                } else {
+                                                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
+                                                        items(report.largestFiles.size, key = { report.largestFiles[it].absolutePath }) { idx -> LargestFileItemCard(report.largestFiles[idx]) }
+                                                    }
+                                                }
+                                            }
                                         }
                                     } else {
-                                        Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().weight(1f)) {
-                                            CategoryBreakdownSection(Modifier.fillMaxWidth().weight(1f))
-                                            LargestFilesSection(Modifier.fillMaxWidth().weight(1f))
+                                        LazyColumn(
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth().weight(1f)
+                                        ) {
+                                            item { SummaryCard() }
+                                            item {
+                                                Text(strings.categoryBreakdown, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+                                            }
+                                            items(report.categories.size) { idx -> CategoryItemCard(report.categories[idx]) }
+                                            item {
+                                                Text("${strings.largestFilesTitle} (${report.largestFiles.size})", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+                                            }
+                                            if (report.largestFiles.isEmpty()) {
+                                                item {
+                                                    Text(strings.noLargeFiles, color = TextSecondary, modifier = Modifier.padding(vertical = 12.dp))
+                                                }
+                                            } else {
+                                                items(report.largestFiles.size, key = { report.largestFiles[it].absolutePath }) { idx ->
+                                                    LargestFileItemCard(report.largestFiles[idx])
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1156,8 +1459,20 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(strings.btTitle, color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                                    FileActionButton(text = strings.home, highlight = true, onClick = { goHomeDashboard() })
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                        if (!isWideScreen) {
+                                            FileActionButton(text = "☰", onClick = { showNavDrawer = true })
+                                        }
+                                        Text(
+                                            strings.btTitle,
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.Black,
+                                            style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    FileActionButton(text = if (isCompact) "⌂" else strings.home, highlight = true, onClick = { goHomeDashboard() })
                                 }
 
                                 @Composable
@@ -1168,8 +1483,13 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                         border = BorderStroke(1.dp, if (btEnabled) Color(0xFF448AFF) else Color(0x28FFFFFF)),
                                         modifier = cardModifier
                                     ) {
+                                        val colMod = if (isWideScreen) {
+                                            Modifier.padding(18.dp).verticalScroll(rememberScrollState())
+                                        } else {
+                                            Modifier.padding(16.dp)
+                                        }
                                         Column(
-                                            modifier = Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                                            modifier = colMod,
                                             verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
                                             Text(strings.btDeviceStatus, color = AccentCyan, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
@@ -1190,10 +1510,11 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             )
                                             Text(text = strings.btNote, color = TextSecondary, style = MaterialTheme.typography.labelSmall)
                                             Spacer(modifier = Modifier.height(2.dp))
-                                            FileActionButton(text = strings.btMakeDiscoverable, modifier = Modifier.fillMaxWidth(), highlight = true, onClick = { requestBluetoothDiscoverable() })
+                                            FileActionButton(text = strings.btMakeDiscoverable, modifier = Modifier.fillMaxWidth(), highlight = true, centerContent = false, onClick = { requestBluetoothDiscoverable() })
                                             FileActionButton(
                                                 text = strings.btIncomingFiles,
                                                 modifier = Modifier.fillMaxWidth(),
+                                                centerContent = false,
                                                 onClick = {
                                                     val candidates = listOf(
                                                         File(internalRoot, "bluetooth"),
@@ -1208,6 +1529,7 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             FileActionButton(
                                                 text = strings.btSendFiles,
                                                 modifier = Modifier.fillMaxWidth(),
+                                                centerContent = false,
                                                 onClick = {
                                                     navigateTo(FileManagerView.BROWSER, category = null, dir = internalRoot)
                                                     isSelectionMode = true
@@ -1215,8 +1537,8 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                                     Toast.makeText(context, strings.btSendToast, Toast.LENGTH_LONG).show()
                                                 }
                                             )
-                                            FileActionButton(text = strings.btFastWifiTransfer, modifier = Modifier.fillMaxWidth(), onClick = { navigateTo(FileManagerView.REMOTE) })
-                                            FileActionButton(text = strings.btSystemSettings, modifier = Modifier.fillMaxWidth(), onClick = { openSystemBluetoothSettings() })
+                                            FileActionButton(text = strings.btFastWifiTransfer, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = { navigateTo(FileManagerView.REMOTE) })
+                                            FileActionButton(text = strings.btSystemSettings, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = { openSystemBluetoothSettings() })
                                         }
                                     }
                                 }
@@ -1229,7 +1551,7 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                         border = BorderStroke(1.dp, Color(0x28FFFFFF)),
                                         modifier = cardModifier
                                     ) {
-                                        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1252,13 +1574,29 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                                     }
                                                 )
                                             } else if (bondedDevices.isEmpty()) {
-                                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                    Text(strings.btNoPairedDevices, color = TextSecondary, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall)
-                                                }
-                                            } else {
+                                                Text(strings.btNoPairedDevices, color = TextSecondary, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp))
+                                            } else if (isWideScreen) {
                                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
                                                     items(bondedDevices.size) { idx ->
                                                         val (name, addr) = bondedDevices[idx]
+                                                        Surface(
+                                                            shape = RoundedCornerShape(10.dp),
+                                                            color = SearchBarBg,
+                                                            border = BorderStroke(1.dp, Color(0x22FFFFFF)),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Column(modifier = Modifier.padding(12.dp)) {
+                                                                Text(name, color = TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                                                if (addr.isNotBlank()) {
+                                                                    Text(addr, color = TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                                    bondedDevices.forEach { (name, addr) ->
                                                         Surface(
                                                             shape = RoundedCornerShape(10.dp),
                                                             color = SearchBarBg,
@@ -1285,9 +1623,12 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                         BtPairedCard(Modifier.weight(1f).fillMaxHeight())
                                     }
                                 } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().weight(1f)) {
-                                        BtStatusCard(Modifier.fillMaxWidth().weight(1f))
-                                        BtPairedCard(Modifier.fillMaxWidth().weight(1f))
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+                                    ) {
+                                        BtStatusCard(Modifier.fillMaxWidth())
+                                        BtPairedCard(Modifier.fillMaxWidth())
                                     }
                                 }
                             }
@@ -1306,8 +1647,20 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(strings.remoteTitle, color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                                    FileActionButton(text = strings.home, onClick = { goHomeDashboard() })
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                        if (!isWideScreen) {
+                                            FileActionButton(text = "☰", onClick = { showNavDrawer = true })
+                                        }
+                                        Text(
+                                            strings.remoteTitle,
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.Black,
+                                            style = if (isCompact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    FileActionButton(text = if (isCompact) "⌂" else strings.home, highlight = true, onClick = { goHomeDashboard() })
                                 }
 
                                 @Composable
@@ -1322,7 +1675,13 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             Text(strings.webTransferTitle, color = AccentCyan, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                                             Text(strings.webTransferDesc, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                                             if (wifiServerUrl != null) {
-                                                ServerBadge(strings.webServerPrompt, wifiServerUrl ?: "")
+                                                val url = wifiServerUrl.orEmpty()
+                                                ServerBadge(
+                                                    label = strings.webServerPrompt,
+                                                    url = url,
+                                                    copyLabel = strings.copyUrlBtn,
+                                                    onCopy = { copyToClipboard("Web URL", url, strings.urlCopiedMsg) }
+                                                )
                                             }
                                             FileActionButton(
                                                 text = if (wifiServerUrl != null) strings.stopBtn else strings.startWebBtn,
@@ -1357,7 +1716,13 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             Text(strings.ftpTitle, color = Color(0xFFCE93D8), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                                             Text(strings.ftpDesc, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                                             if (ftpServerUrl != null) {
-                                                ServerBadge(strings.ftpPrompt, ftpServerUrl ?: "")
+                                                val url = ftpServerUrl.orEmpty()
+                                                ServerBadge(
+                                                    label = strings.ftpPrompt,
+                                                    url = url,
+                                                    copyLabel = strings.copyUrlBtn,
+                                                    onCopy = { copyToClipboard("FTP URL", url, strings.urlCopiedMsg) }
+                                                )
                                             }
                                             FileActionButton(
                                                 text = if (ftpServerUrl != null) strings.stopFtpBtn else strings.startFtpBtn,
@@ -1397,27 +1762,29 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                         FileManagerView.TRASH -> {
                             Column(modifier = Modifier.fillMaxSize().padding(if (isWideScreen) 18.dp else 12.dp)) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                                        FileActionButton(text = strings.home, onClick = { goHomeDashboard() })
-                                        Text("${strings.trashTitle} (${trashEntries.size})", color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                        if (!isWideScreen) {
+                                            FileActionButton(text = "☰", onClick = { showNavDrawer = true })
+                                        }
+                                        FileActionButton(text = if (isCompact) "⌂" else strings.home, onClick = { goHomeDashboard() })
+                                        Text(
+                                            "${strings.trashTitle} (${trashEntries.size})",
+                                            color = AccentCyan,
+                                            fontWeight = FontWeight.Black,
+                                            style = if (isCompact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                     if (trashEntries.isNotEmpty()) {
                                         FileActionButton(
-                                            text = strings.emptyTrashBtn,
+                                            text = if (isCompact) "🗑" else strings.emptyTrashBtn,
                                             highlight = true,
-                                            onClick = {
-                                                scope.launch(Dispatchers.IO) {
-                                                    val n = FileOperationsHelper.emptyTrash()
-                                                    withContext(Dispatchers.Main) {
-                                                        refreshTrigger++
-                                                        Toast.makeText(context, strings.permDeletedCount(n), Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            }
+                                            onClick = { confirmEmptyTrash = true }
                                         )
                                     }
                                 }
@@ -1436,31 +1803,60 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                                 border = BorderStroke(1.dp, Color(0x22FFFFFF)),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(item.originalName, color = TextPrimary, fontWeight = FontWeight.Bold)
-                                                        Text(item.originalPath.ifBlank { strings.unknownOldPath }, color = TextSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    }
-                                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                        FileActionButton(text = strings.restoreBtn, highlight = true, onClick = {
-                                                            scope.launch(Dispatchers.IO) {
-                                                                val ok = FileOperationsHelper.restoreFromTrash(item)
-                                                                withContext(Dispatchers.Main) {
-                                                                    refreshTrigger++
-                                                                    Toast.makeText(context, if (ok) strings.restoredMsg(item.originalName) else strings.restoreFailed, Toast.LENGTH_SHORT).show()
+                                                if (isCompact) {
+                                                    Column(
+                                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        Column {
+                                                            Text(item.originalName, color = TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                            Text(item.originalPath.ifBlank { strings.unknownOldPath }, color = TextSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        }
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                                            FileActionButton(text = strings.restoreBtn, highlight = true, modifier = Modifier.weight(1f), onClick = {
+                                                                scope.launch(Dispatchers.IO) {
+                                                                    val ok = FileOperationsHelper.restoreFromTrash(item)
+                                                                    withContext(Dispatchers.Main) {
+                                                                        refreshTrigger++
+                                                                        Toast.makeText(context, if (ok) strings.restoredMsg(item.originalName) else strings.restoreFailed, Toast.LENGTH_SHORT).show()
+                                                                    }
                                                                 }
-                                                            }
-                                                        })
-                                                        FileActionButton(text = strings.deletePermBtn, onClick = {
-                                                            scope.launch(Dispatchers.IO) {
-                                                                FileOperationsHelper.deleteFromTrashPermanently(item)
-                                                                withContext(Dispatchers.Main) { refreshTrigger++ }
-                                                            }
-                                                        })
+                                                            })
+                                                            FileActionButton(text = strings.deletePermBtn, modifier = Modifier.weight(1f), onClick = {
+                                                                scope.launch(Dispatchers.IO) {
+                                                                    FileOperationsHelper.deleteFromTrashPermanently(item)
+                                                                    withContext(Dispatchers.Main) { refreshTrigger++ }
+                                                                }
+                                                            })
+                                                        }
+                                                    }
+                                                } else {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(item.originalName, color = TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                            Text(item.originalPath.ifBlank { strings.unknownOldPath }, color = TextSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        }
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                            FileActionButton(text = strings.restoreBtn, highlight = true, onClick = {
+                                                                scope.launch(Dispatchers.IO) {
+                                                                    val ok = FileOperationsHelper.restoreFromTrash(item)
+                                                                    withContext(Dispatchers.Main) {
+                                                                        refreshTrigger++
+                                                                        Toast.makeText(context, if (ok) strings.restoredMsg(item.originalName) else strings.restoreFailed, Toast.LENGTH_SHORT).show()
+                                                                    }
+                                                                }
+                                                            })
+                                                            FileActionButton(text = strings.deletePermBtn, onClick = {
+                                                                scope.launch(Dispatchers.IO) {
+                                                                    FileOperationsHelper.deleteFromTrashPermanently(item)
+                                                                    withContext(Dispatchers.Main) { refreshTrigger++ }
+                                                                }
+                                                            })
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1470,98 +1866,307 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                             }
                         }
 
+                        @OptIn(ExperimentalFoundationApi::class)
                         FileManagerView.BROWSER -> {
-                            Column(modifier = Modifier.fillMaxSize().padding(if (isWideScreen) 18.dp else 12.dp)) {
-                                // Browser Top Bar
+                            Column(modifier = Modifier.fillMaxSize().padding(horizontal = if (isWideScreen) 18.dp else 10.dp, vertical = 10.dp)) {
+                                // Browser Top Bar (Adaptive for Phone / Tablet / TV)
                                 if (isSelectionMode) {
                                     val selectedFiles = entries.filter { selectedPaths.contains(it.absolutePath) }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(strings.selectedCount(selectedFiles.size), color = AccentCyan, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-                                        FileActionButton(
-                                            text = if (selectedPaths.size == entries.size && entries.isNotEmpty()) strings.clearSel else strings.selectAll,
-                                            onClick = {
-                                                selectedPaths = if (selectedPaths.size == entries.size) emptySet() else entries.map { it.absolutePath }.toSet()
-                                            }
-                                        )
-                                        FileActionButton(text = strings.copyBtn, highlight = selectedFiles.isNotEmpty(), onClick = {
-                                            if (selectedFiles.isNotEmpty()) {
-                                                clipboardFiles = selectedFiles
-                                                clipboardMode = ClipboardMode.COPY
-                                                isSelectionMode = false
-                                                selectedPaths = emptySet()
-                                                Toast.makeText(context, strings.copiedCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
-                                            }
-                                        })
-                                        FileActionButton(text = strings.cutBtn, onClick = {
-                                            if (selectedFiles.isNotEmpty()) {
-                                                clipboardFiles = selectedFiles
-                                                clipboardMode = ClipboardMode.CUT
-                                                isSelectionMode = false
-                                                selectedPaths = emptySet()
-                                                Toast.makeText(context, strings.cutCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
-                                            }
-                                        })
-                                        FileActionButton(text = strings.shareBtn, onClick = { shareFilesViaSystem(selectedFiles) })
-                                        FileActionButton(text = strings.moveToTrashBtn, onClick = {
-                                            val targets = selectedFiles.toList()
-                                            isSelectionMode = false
-                                            selectedPaths = emptySet()
-                                            scope.launch(Dispatchers.IO) {
-                                                var count = 0
-                                                targets.forEach { if (FileOperationsHelper.moveToTrash(it)) count++ }
-                                                withContext(Dispatchers.Main) {
-                                                    refreshTrigger++
-                                                    Toast.makeText(context, strings.trashedCount(count), Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        })
-                                        FileActionButton(text = "✕", onClick = {
-                                            isSelectionMode = false
-                                            selectedPaths = emptySet()
-                                        })
-                                    }
-                                } else {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        FileActionButton(text = strings.home, highlight = true, onClick = { goHomeDashboard() })
-                                        FileActionButton(text = strings.back, onClick = { navigateBack() })
-                                        Text(
-                                            text = activeCategory?.localizedLabel(strings) ?: currentDir.absolutePath,
-                                            color = TextPrimary,
-                                            fontWeight = FontWeight.Bold,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (clipboardFiles.isNotEmpty() && activeCategory == null) {
-                                            FileActionButton(text = strings.pasteBtn(clipboardFiles.size), highlight = true, onClick = { pasteClipboard() })
-                                        }
-                                        FileActionButton(text = strings.selectBtn, onClick = {
-                                            isSelectionMode = true
-                                            selectedPaths = emptySet()
-                                        })
-                                        if (activeCategory == null) {
+                                    if (isWideScreen) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(strings.selectedCount(selectedFiles.size), color = AccentCyan, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
                                             FileActionButton(
-                                                text = "⇅ ${sortMode.localizedLabel(strings)}",
+                                                text = if (selectedPaths.size == entries.size && entries.isNotEmpty()) strings.clearSel else strings.selectAll,
                                                 onClick = {
-                                                    val modes = FileSortMode.entries
-                                                    sortMode = modes[(modes.indexOf(sortMode) + 1) % modes.size]
+                                                    selectedPaths = if (selectedPaths.size == entries.size) emptySet() else entries.map { it.absolutePath }.toSet()
                                                 }
                                             )
+                                            FileActionButton(text = strings.copyBtn, highlight = selectedFiles.isNotEmpty(), onClick = {
+                                                if (selectedFiles.isNotEmpty()) {
+                                                    clipboardFiles = selectedFiles
+                                                    clipboardMode = ClipboardMode.COPY
+                                                    isSelectionMode = false
+                                                    selectedPaths = emptySet()
+                                                    Toast.makeText(context, strings.copiedCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
+                                                }
+                                            })
+                                            FileActionButton(text = strings.cutBtn, onClick = {
+                                                if (selectedFiles.isNotEmpty()) {
+                                                    clipboardFiles = selectedFiles
+                                                    clipboardMode = ClipboardMode.CUT
+                                                    isSelectionMode = false
+                                                    selectedPaths = emptySet()
+                                                    Toast.makeText(context, strings.cutCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
+                                                }
+                                            })
+                                            FileActionButton(text = strings.zipShortBtn, onClick = {
+                                                if (selectedFiles.isNotEmpty()) {
+                                                    zipTargetFiles = selectedFiles
+                                                }
+                                            })
+                                            FileActionButton(text = strings.shareBtn, onClick = { shareFilesViaSystem(selectedFiles) })
+                                            FileActionButton(text = strings.moveToTrashBtn, onClick = {
+                                                val targets = selectedFiles.toList()
+                                                isSelectionMode = false
+                                                selectedPaths = emptySet()
+                                                scope.launch(Dispatchers.IO) {
+                                                    var count = 0
+                                                    targets.forEach { if (FileOperationsHelper.moveToTrash(it)) count++ }
+                                                    withContext(Dispatchers.Main) {
+                                                        refreshTrigger++
+                                                        Toast.makeText(context, strings.trashedCount(count), Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            })
+                                            FileActionButton(text = "✕", onClick = {
+                                                isSelectionMode = false
+                                                selectedPaths = emptySet()
+                                            })
                                         }
-                                        FileActionButton(text = if (isGridView) strings.listView else strings.gridView, onClick = { isGridView = !isGridView })
+                                    } else {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(strings.selectedCount(selectedFiles.size), color = AccentCyan, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                                                FileActionButton(
+                                                    text = if (selectedPaths.size == entries.size && entries.isNotEmpty()) strings.clearSel else strings.selectAll,
+                                                    onClick = {
+                                                        selectedPaths = if (selectedPaths.size == entries.size) emptySet() else entries.map { it.absolutePath }.toSet()
+                                                    }
+                                                )
+                                                FileActionButton(text = "✕", onClick = {
+                                                    isSelectionMode = false
+                                                    selectedPaths = emptySet()
+                                                })
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                FileActionButton(text = strings.copyBtn, highlight = selectedFiles.isNotEmpty(), onClick = {
+                                                    if (selectedFiles.isNotEmpty()) {
+                                                        clipboardFiles = selectedFiles
+                                                        clipboardMode = ClipboardMode.COPY
+                                                        isSelectionMode = false
+                                                        selectedPaths = emptySet()
+                                                        Toast.makeText(context, strings.copiedCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
+                                                    }
+                                                })
+                                                FileActionButton(text = strings.cutBtn, onClick = {
+                                                    if (selectedFiles.isNotEmpty()) {
+                                                        clipboardFiles = selectedFiles
+                                                        clipboardMode = ClipboardMode.CUT
+                                                        isSelectionMode = false
+                                                        selectedPaths = emptySet()
+                                                        Toast.makeText(context, strings.cutCount(selectedFiles.size), Toast.LENGTH_SHORT).show()
+                                                    }
+                                                })
+                                                FileActionButton(text = strings.zipShortBtn, onClick = {
+                                                    if (selectedFiles.isNotEmpty()) {
+                                                        zipTargetFiles = selectedFiles
+                                                    }
+                                                })
+                                                FileActionButton(text = strings.shareBtn, onClick = { shareFilesViaSystem(selectedFiles) })
+                                                FileActionButton(text = strings.moveToTrashBtn, onClick = {
+                                                    val targets = selectedFiles.toList()
+                                                    isSelectionMode = false
+                                                    selectedPaths = emptySet()
+                                                    scope.launch(Dispatchers.IO) {
+                                                        var count = 0
+                                                        targets.forEach { if (FileOperationsHelper.moveToTrash(it)) count++ }
+                                                        withContext(Dispatchers.Main) {
+                                                            refreshTrigger++
+                                                            Toast.makeText(context, strings.trashedCount(count), Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    }
+                                                })
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (!isWideScreen) {
+                                                FileActionButton(text = "☰", onClick = { showNavDrawer = true })
+                                            }
+                                            FileActionButton(text = if (isCompact) "⌂" else strings.home, highlight = true, onClick = { goHomeDashboard() })
+                                            FileActionButton(text = if (isCompact) "←" else strings.back, onClick = { navigateBack() })
+                                            Text(
+                                                text = activeCategory?.localizedLabel(strings) ?: currentDir.name.ifBlank { currentDir.absolutePath },
+                                                color = TextPrimary,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            FileActionButton(
+                                                text = if (isCompact) "🔍" else strings.searchBtn,
+                                                highlight = isSearchOpen,
+                                                onClick = {
+                                                    if (isSearchOpen) {
+                                                        isSearchOpen = false
+                                                        searchQuery = ""
+                                                        searchRecursive = false
+                                                    } else {
+                                                        isSearchOpen = true
+                                                    }
+                                                }
+                                            )
+                                            FileActionButton(text = "↻", onClick = { refreshTrigger++ })
+                                        }
+
+                                        // Clickable Breadcrumb Bar
                                         if (activeCategory == null) {
-                                            FileActionButton(text = strings.newFolderBtn, onClick = { showNewFolderDialog = true })
+                                            val rootMatch = storageRoots.firstOrNull { (_, p) ->
+                                                currentDir.absolutePath == p || currentDir.absolutePath.startsWith("$p/")
+                                            }
+                                            val baseLabel = rootMatch?.first ?: "/"
+                                            val basePath = rootMatch?.second ?: "/"
+                                            val relParts = if (rootMatch != null) {
+                                                currentDir.absolutePath.removePrefix(basePath).trim('/').split('/').filter { it.isNotBlank() }
+                                            } else {
+                                                currentDir.absolutePath.trim('/').split('/').filter { it.isNotBlank() }
+                                            }
+                                            val crumbs = buildList<Pair<String, File>> {
+                                                add(baseLabel to File(basePath))
+                                                var running = basePath.trimEnd('/')
+                                                for (part in relParts) {
+                                                    running = "$running/$part"
+                                                    add(part to File(running))
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                crumbs.forEachIndexed { i, (label, targetDir) ->
+                                                    val isLast = i == crumbs.lastIndex
+                                                    if (i > 0) {
+                                                        Text("›", color = TextSecondary, fontSize = 13.sp)
+                                                    }
+                                                    Surface(
+                                                        onClick = {
+                                                            if (!isLast) {
+                                                                navigateTo(FileManagerView.BROWSER, category = null, dir = targetDir)
+                                                            }
+                                                        },
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = if (isLast) Color(0x2800E5FF) else Color(0x18FFFFFF),
+                                                        border = BorderStroke(1.dp, if (isLast) AccentCyan else Color(0x18FFFFFF))
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = if (isLast) AccentCyan else TextPrimary,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
-                                        FileActionButton(text = "↻", onClick = { refreshTrigger++ })
+
+                                        // Expandable Search Bar
+                                        if (isSearchOpen) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = searchQuery,
+                                                    onValueChange = { searchQuery = it },
+                                                    placeholder = { Text(strings.searchPlaceholder, color = TextSecondary, fontSize = 13.sp) },
+                                                    singleLine = true,
+                                                    colors = OutlinedTextFieldDefaults.colors(
+                                                        focusedTextColor = TextPrimary,
+                                                        unfocusedTextColor = TextPrimary,
+                                                        focusedBorderColor = AccentCyan,
+                                                        unfocusedBorderColor = Color(0x33FFFFFF)
+                                                    ),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (activeCategory == null) {
+                                                    FileActionButton(
+                                                        text = if (isCompact) "⋯" else strings.searchSubfolders,
+                                                        highlight = searchRecursive,
+                                                        onClick = { searchRecursive = !searchRecursive }
+                                                    )
+                                                }
+                                                FileActionButton(
+                                                    text = "✕",
+                                                    onClick = {
+                                                        if (searchQuery.isNotEmpty()) {
+                                                            searchQuery = ""
+                                                        } else {
+                                                            isSearchOpen = false
+                                                            searchRecursive = false
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+
+                                        // Scrollable Browser Action Bar
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (clipboardFiles.isNotEmpty() && activeCategory == null) {
+                                                FileActionButton(text = strings.pasteBtn(clipboardFiles.size), highlight = true, onClick = { pasteClipboard() })
+                                            }
+                                            FileActionButton(text = strings.selectBtn, onClick = {
+                                                isSelectionMode = true
+                                                selectedPaths = emptySet()
+                                            })
+                                            if (activeCategory == null) {
+                                                FileActionButton(
+                                                    text = "⇅ ${sortMode.localizedLabel(strings)}",
+                                                    onClick = {
+                                                        val modes = FileSortMode.entries
+                                                        sortMode = modes[(modes.indexOf(sortMode) + 1) % modes.size]
+                                                    }
+                                                )
+                                                FileActionButton(
+                                                    text = if (sortAscending) strings.sortAsc else strings.sortDesc,
+                                                    onClick = { sortAscending = !sortAscending }
+                                                )
+                                            }
+                                            FileActionButton(text = if (isGridView) strings.listView else strings.gridView, onClick = { isGridView = !isGridView })
+                                            if (activeCategory == null) {
+                                                FileActionButton(text = strings.newFolderBtn, onClick = { showNewFolderDialog = true })
+                                                FileActionButton(
+                                                    text = if (showHiddenFiles) strings.hiddenOn else strings.hiddenOff,
+                                                    highlight = showHiddenFiles,
+                                                    onClick = { toggleHiddenFiles() }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1577,13 +2182,18 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                 } else if (entries.isEmpty()) {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                         Text(
-                                            text = if (activeCategory != null) strings.noCategoryFiles else strings.emptyFolder,
-                                            color = TextSecondary
+                                            text = when {
+                                                searchQuery.isNotBlank() -> strings.searchNoResults
+                                                activeCategory != null -> strings.noCategoryFiles
+                                                else -> strings.emptyFolder
+                                            },
+                                            color = TextSecondary,
+                                            textAlign = TextAlign.Center
                                         )
                                     }
                                 } else if (isGridView) {
                                     LazyVerticalGrid(
-                                        columns = GridCells.Fixed(browserGridCols),
+                                        columns = GridCells.Adaptive(minSize = browserGridMin),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                         modifier = Modifier.fillMaxSize()
@@ -1592,23 +2202,28 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             val file = entries[idx]
                                             val isSelected = selectedPaths.contains(file.absolutePath)
                                             var isFocused by remember { mutableStateOf(false) }
+                                            val shape = RoundedCornerShape(12.dp)
                                             Surface(
-                                                onClick = {
-                                                    if (isSelectionMode) toggleSelect(file)
-                                                    else if (file.isDirectory) { navigateTo(FileManagerView.BROWSER, category = null, dir = file) }
-                                                    else openFile(file)
-                                                },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .height(134.dp)
+                                                    .height(140.dp)
+                                                    .clip(shape)
                                                     .onFocusChanged { isFocused = it.isFocused }
+                                                    .combinedClickable(
+                                                        onClick = {
+                                                            if (isSelectionMode) toggleSelect(file)
+                                                            else if (file.isDirectory) { navigateTo(FileManagerView.BROWSER, category = null, dir = file) }
+                                                            else openFile(file)
+                                                        },
+                                                        onLongClick = { selectedFileForMenu = file }
+                                                    )
                                                     .onKeyEvent { ev ->
                                                         if (ev.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
                                                             selectedFileForMenu = file
                                                             true
                                                         } else false
                                                     },
-                                                shape = RoundedCornerShape(12.dp),
+                                                shape = shape,
                                                 color = when {
                                                     isSelected -> Color(0x3300E5FF)
                                                     isFocused -> CardBgFocused
@@ -1671,6 +2286,18 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                                                 .background(Color(0xAA000000), RoundedCornerShape(4.dp))
                                                                 .padding(horizontal = 3.dp)
                                                         )
+                                                    } else {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .padding(4.dp)
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(Color(0x99060913))
+                                                                .clickable { selectedFileForMenu = file }
+                                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text("⋮", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1682,22 +2309,27 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                             val file = entries[idx]
                                             val isSelected = selectedPaths.contains(file.absolutePath)
                                             var isFocused by remember { mutableStateOf(false) }
+                                            val shape = RoundedCornerShape(10.dp)
                                             Surface(
-                                                onClick = {
-                                                    if (isSelectionMode) toggleSelect(file)
-                                                    else if (file.isDirectory) { navigateTo(FileManagerView.BROWSER, category = null, dir = file) }
-                                                    else openFile(file)
-                                                },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .clip(shape)
                                                     .onFocusChanged { isFocused = it.isFocused }
+                                                    .combinedClickable(
+                                                        onClick = {
+                                                            if (isSelectionMode) toggleSelect(file)
+                                                            else if (file.isDirectory) { navigateTo(FileManagerView.BROWSER, category = null, dir = file) }
+                                                            else openFile(file)
+                                                        },
+                                                        onLongClick = { selectedFileForMenu = file }
+                                                    )
                                                     .onKeyEvent { ev ->
                                                         if (ev.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
                                                             selectedFileForMenu = file
                                                             true
                                                         } else false
                                                     },
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = shape,
                                                 color = when {
                                                     isSelected -> Color(0x3300E5FF)
                                                     isFocused -> CardBgFocused
@@ -1749,7 +2381,7 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
             }
         }
 
-        // Built-in Full-Screen Image Viewer Overlay (D-pad Left/Right + instant Back)
+        // Built-in Full-Screen Image Viewer Overlay (Touch Pinch/Zoom/Pan/Swipe + D-pad Left/Right)
         val currentPreview = previewImageFile
         if (currentPreview != null) {
             val imageList = remember(entries) {
@@ -1758,6 +2390,8 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
             val currentIdx = imageList.indexOfFirst { it.absolutePath == currentPreview.absolutePath }
             var bitmap by remember(currentPreview.absolutePath) { mutableStateOf<Bitmap?>(null) }
             var isLoadingBitmap by remember(currentPreview.absolutePath) { mutableStateOf(true) }
+            var scale by remember(currentPreview.absolutePath) { mutableFloatStateOf(1f) }
+            var offset by remember(currentPreview.absolutePath) { mutableStateOf(Offset.Zero) }
             val viewerFocus = remember { FocusRequester() }
 
             LaunchedEffect(currentPreview.absolutePath) {
@@ -1770,6 +2404,18 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                 runCatching { viewerFocus.requestFocus() }
             }
 
+            fun showPrevImage() {
+                if (imageList.size > 1 && currentIdx >= 0) {
+                    previewImageFile = imageList[(currentIdx - 1 + imageList.size) % imageList.size]
+                }
+            }
+
+            fun showNextImage() {
+                if (imageList.size > 1 && currentIdx >= 0) {
+                    previewImageFile = imageList[(currentIdx + 1) % imageList.size]
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1779,18 +2425,8 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                     .onKeyEvent { ev ->
                         if (ev.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
                             when (ev.nativeKeyEvent.keyCode) {
-                                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                    if (imageList.isNotEmpty() && currentIdx in imageList.indices) {
-                                        previewImageFile = imageList[(currentIdx + 1) % imageList.size]
-                                    }
-                                    true
-                                }
-                                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                    if (imageList.isNotEmpty() && currentIdx in imageList.indices) {
-                                        previewImageFile = imageList[(currentIdx - 1 + imageList.size) % imageList.size]
-                                    }
-                                    true
-                                }
+                                KeyEvent.KEYCODE_DPAD_RIGHT -> { showNextImage(); true }
+                                KeyEvent.KEYCODE_DPAD_LEFT -> { showPrevImage(); true }
                                 else -> false
                             }
                         } else false
@@ -1804,7 +2440,52 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 16.dp, bottom = 70.dp, start = 24.dp, end = 24.dp)
+                            .padding(top = 60.dp, bottom = 74.dp, start = 12.dp, end = 12.dp)
+                            .pointerInput(currentPreview.absolutePath) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (scale > 1.05f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            scale = 2.5f
+                                        }
+                                    }
+                                )
+                            }
+                            .pointerInput(currentPreview.absolutePath) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    val newScale = (scale * zoom).coerceIn(1f, 4f)
+                                    scale = newScale
+                                    offset = if (newScale > 1.01f) {
+                                        Offset(
+                                            x = (offset.x + pan.x).coerceIn(-600f * (newScale - 1f), 600f * (newScale - 1f)),
+                                            y = (offset.y + pan.y).coerceIn(-600f * (newScale - 1f), 600f * (newScale - 1f))
+                                        )
+                                    } else {
+                                        Offset.Zero
+                                    }
+                                }
+                            }
+                            .pointerInput(currentPreview.absolutePath, scale, imageList.size, currentIdx) {
+                                if (scale <= 1.05f && imageList.size > 1) {
+                                    var totalDrag = 0f
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { totalDrag = 0f },
+                                        onDragEnd = {
+                                            if (totalDrag < -110f) showNextImage()
+                                            else if (totalDrag > 110f) showPrevImage()
+                                        },
+                                        onHorizontalDrag = { _, dragAmount -> totalDrag += dragAmount }
+                                    )
+                                }
+                            }
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y
+                            )
                     )
                 } else if (isLoadingBitmap) {
                     CircularProgressIndicator(color = AccentCyan, modifier = Modifier.align(Alignment.Center))
@@ -1812,16 +2493,17 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                     Text(text = strings.imageLoadError, color = TextSecondary, modifier = Modifier.align(Alignment.Center))
                 }
 
+                // Image Viewer Top Bar
                 Row(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
+                        .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .background(Color(0xCC060913))
-                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
                             text = currentPreview.name,
                             color = TextPrimary,
@@ -1831,29 +2513,151 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                             overflow = TextOverflow.Ellipsis
                         )
                         val posText = if (currentIdx >= 0 && imageList.size > 1) {
-                            strings.imageNavHint(currentIdx, imageList.size)
+                            strings.imageSwipeHint(currentIdx, imageList.size)
                         } else {
                             LocalWifiFileServer.formatBytes(currentPreview.length())
                         }
                         Text(text = posText, color = TextSecondary, style = MaterialTheme.typography.labelSmall)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (imageList.size > 1 && currentIdx >= 0) {
-                            FileActionButton(text = strings.prevBtn, onClick = {
-                                previewImageFile = imageList[(currentIdx - 1 + imageList.size) % imageList.size]
-                            })
-                            FileActionButton(text = strings.nextBtn, onClick = {
-                                previewImageFile = imageList[(currentIdx + 1) % imageList.size]
+                    FileActionButton(text = "✕", highlight = true, onClick = { previewImageFile = null })
+                }
+
+                // Image Viewer Bottom Bar
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color(0xCC060913))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (imageList.size > 1 && currentIdx >= 0) {
+                        FileActionButton(text = if (isCompact) "◀" else strings.prevBtn, onClick = { showPrevImage() })
+                        FileActionButton(text = if (isCompact) "▶" else strings.nextBtn, onClick = { showNextImage() })
+                    }
+                    if (scale > 1.05f) {
+                        FileActionButton(text = strings.zoomResetBtn, onClick = { scale = 1f; offset = Offset.Zero })
+                    }
+                    FileActionButton(text = if (isCompact) "📤" else strings.shareBtn, onClick = {
+                        shareFilesViaSystem(listOf(currentPreview))
+                    })
+                    FileActionButton(text = if (isCompact) "↗" else strings.openExternalBtn, onClick = {
+                        val target = currentPreview
+                        previewImageFile = null
+                        openFile(target, forceExternal = true)
+                    })
+                }
+            }
+        }
+
+        // Built-in Text / Code Viewer Overlay
+        val currentTextFile = textPreviewFile
+        if (currentTextFile != null) {
+            var content by remember(currentTextFile.absolutePath) { mutableStateOf("") }
+            var truncated by remember(currentTextFile.absolutePath) { mutableStateOf(false) }
+            var failed by remember(currentTextFile.absolutePath) { mutableStateOf(false) }
+            var loading by remember(currentTextFile.absolutePath) { mutableStateOf(true) }
+
+            LaunchedEffect(currentTextFile.absolutePath) {
+                loading = true
+                failed = false
+                val res = withContext(Dispatchers.IO) { FileOperationsHelper.readTextPreview(currentTextFile) }
+                res.fold(
+                    onSuccess = { (txt, isCut) -> content = txt; truncated = isCut },
+                    onFailure = { failed = true }
+                )
+                loading = false
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xF8060A16))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xE60B1124))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(currentTextFile.name, color = AccentCyan, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(LocalWifiFileServer.formatBytes(currentTextFile.length()), color = TextSecondary, style = MaterialTheme.typography.labelSmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!loading && !failed) {
+                            FileActionButton(text = if (isCompact) "📋" else strings.copyAllBtn, onClick = {
+                                copyToClipboard(currentTextFile.name, content, strings.copiedToClipboard)
                             })
                         }
-                        FileActionButton(text = strings.openExternalBtn, onClick = {
-                            val target = currentPreview
-                            previewImageFile = null
+                        FileActionButton(text = if (isCompact) "↗" else strings.openExternalBtn, onClick = {
+                            val target = currentTextFile
+                            textPreviewFile = null
                             openFile(target, forceExternal = true)
                         })
-                        FileActionButton(text = strings.close, highlight = true, onClick = {
-                            previewImageFile = null
-                        })
+                        FileActionButton(text = "✕", highlight = true, onClick = { textPreviewFile = null })
+                    }
+                }
+                if (truncated) {
+                    Text(
+                        text = strings.textTruncatedNote,
+                        color = Color(0xFFFFAB40),
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth().background(Color(0x28FFAB40)).padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+                when {
+                    loading -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = AccentCyan)
+                    }
+                    failed -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(strings.textLoadError, color = TextSecondary)
+                    }
+                    else -> Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = content,
+                            color = TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        // Responsive Navigation Drawer Dialog (Phones & Small Tablets)
+        if (showNavDrawer) {
+            Dialog(
+                onDismissRequest = { showNavDrawer = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xF8080D1C),
+                    border = BorderStroke(1.dp, AccentCyan),
+                    modifier = Modifier.fillMaxWidth(0.88f).widthIn(max = 340.dp).fillMaxHeight(0.86f)
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(strings.navMenuTitle, color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                            FileActionButton(text = "✕", onClick = { showNavDrawer = false })
+                        }
+                        NavigationMenuContent(modifier = Modifier.fillMaxWidth().weight(1f))
                     }
                 }
             }
@@ -1862,17 +2666,25 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         // File Context Menu Dialog
         val menuFile = selectedFileForMenu
         if (menuFile != null) {
-            Dialog(onDismissRequest = { selectedFileForMenu = null }) {
+            val isPinned = menuFile.isDirectory && favorites.contains(menuFile.absolutePath)
+            val isTextFile = menuFile.isFile && menuFile.extension.lowercase() in TEXT_PREVIEW_EXTENSIONS
+            Dialog(
+                onDismissRequest = { selectedFileForMenu = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xF5080B11),
                     border = BorderStroke(1.dp, AccentCyan),
-                    modifier = Modifier.widthIn(min = 280.dp, max = 340.dp)
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 380.dp)
                 ) {
-                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(menuFile.name, color = AccentCyan, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Column(
+                        modifier = Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(menuFile.name, color = AccentCyan, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (menuFile.extension.equals("zip", ignoreCase = true)) {
-                            FileActionButton(text = strings.unzipHere, modifier = Modifier.fillMaxWidth(), highlight = true, onClick = {
+                            FileActionButton(text = strings.unzipHere, modifier = Modifier.fillMaxWidth(), highlight = true, centerContent = false, onClick = {
                                 val targetParent = menuFile.parentFile ?: currentDir
                                 selectedFileForMenu = null
                                 scope.launch(Dispatchers.IO) {
@@ -1887,27 +2699,56 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                 }
                             })
                         }
-                        FileActionButton(text = strings.shareContextBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        if (isTextFile) {
+                            FileActionButton(text = strings.openTextViewerBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
+                                val target = menuFile
+                                selectedFileForMenu = null
+                                textPreviewFile = target
+                            })
+                        }
+                        if (menuFile.isDirectory) {
+                            FileActionButton(
+                                text = if (isPinned) strings.unpinFavoriteBtn else strings.pinFavoriteBtn,
+                                modifier = Modifier.fillMaxWidth(),
+                                centerContent = false,
+                                onClick = {
+                                    val target = menuFile
+                                    selectedFileForMenu = null
+                                    toggleFavorite(target)
+                                }
+                            )
+                        }
+                        FileActionButton(text = strings.propertiesBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
+                            val target = menuFile
+                            selectedFileForMenu = null
+                            propertiesTarget = target
+                        })
+                        FileActionButton(text = strings.compressZipBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
+                            val target = menuFile
+                            selectedFileForMenu = null
+                            zipTargetFiles = listOf(target)
+                        })
+                        FileActionButton(text = strings.shareContextBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             selectedFileForMenu = null
                             shareFilesViaSystem(listOf(menuFile))
                         })
-                        FileActionButton(text = strings.copyBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        FileActionButton(text = strings.copyBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             clipboardFiles = listOf(menuFile)
                             clipboardMode = ClipboardMode.COPY
                             selectedFileForMenu = null
                             Toast.makeText(context, strings.copiedSingle(menuFile.name), Toast.LENGTH_SHORT).show()
                         })
-                        FileActionButton(text = strings.cutMoveBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        FileActionButton(text = strings.cutMoveBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             clipboardFiles = listOf(menuFile)
                             clipboardMode = ClipboardMode.CUT
                             selectedFileForMenu = null
                             Toast.makeText(context, strings.cutSingle(menuFile.name), Toast.LENGTH_SHORT).show()
                         })
-                        FileActionButton(text = strings.renameBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        FileActionButton(text = strings.renameBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             renamingFile = menuFile
                             selectedFileForMenu = null
                         })
-                        FileActionButton(text = strings.moveToTrashContextBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        FileActionButton(text = strings.moveToTrashContextBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             val target = menuFile
                             selectedFileForMenu = null
                             scope.launch(Dispatchers.IO) {
@@ -1918,18 +2759,186 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
                                 }
                             }
                         })
-                        FileActionButton(text = strings.permDeleteContextBtn, modifier = Modifier.fillMaxWidth(), onClick = {
+                        FileActionButton(text = strings.permDeleteContextBtn, modifier = Modifier.fillMaxWidth(), centerContent = false, onClick = {
                             val target = menuFile
                             selectedFileForMenu = null
-                            scope.launch(Dispatchers.IO) {
-                                val ok = runCatching { target.deleteRecursively() }.getOrDefault(false)
-                                withContext(Dispatchers.Main) {
-                                    refreshTrigger++
-                                    Toast.makeText(context, if (ok) strings.permDeletedOk else strings.deleteFailed, Toast.LENGTH_SHORT).show()
-                                }
-                            }
+                            confirmPermDeleteFile = target
                         })
                         FileActionButton(text = strings.cancelBtn, modifier = Modifier.fillMaxWidth(), onClick = { selectedFileForMenu = null })
+                    }
+                }
+            }
+        }
+
+        // File / Folder Properties Dialog
+        val propsFile = propertiesTarget
+        if (propsFile != null) {
+            var props by remember(propsFile.absolutePath) { mutableStateOf<FileProperties?>(null) }
+            LaunchedEffect(propsFile.absolutePath) {
+                props = withContext(Dispatchers.IO) { FileOperationsHelper.computeProperties(propsFile) }
+            }
+            Dialog(
+                onDismissRequest = { propertiesTarget = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xF5080B11),
+                    border = BorderStroke(1.dp, AccentCyan),
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 420.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(strings.propertiesTitle, color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                        val p = props
+                        if (p == null) {
+                            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = AccentCyan)
+                            }
+                        } else {
+                            val modDate = remember(p.lastModified) {
+                                DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(p.lastModified))
+                            }
+                            val perms = buildString {
+                                append(if (p.canRead) "R" else "-")
+                                append(if (p.canWrite) "W" else "-")
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SearchBarBg,
+                                border = BorderStroke(1.dp, Color(0x22FFFFFF)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("${strings.propName}: ${p.name}", color = TextPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                                    Text("${strings.propType}: ${if (p.isDirectory) strings.typeFolder else strings.typeFile}", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                    Text("${strings.propSize}: ${LocalWifiFileServer.formatBytes(p.sizeBytes)} (${p.sizeBytes} B)", color = AccentCyan, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                                    if (p.isDirectory) {
+                                        Text("${strings.propContentsLabel}: ${strings.propContents(p.fileCount, p.folderCount)}", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                    Text("${strings.propModified}: $modDate", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                    Text("${strings.propPermissions}: $perms", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                    Text("${strings.propPath}: ${p.path}", color = TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            FileActionButton(text = strings.copyPathBtn, modifier = Modifier.fillMaxWidth(), highlight = true, onClick = {
+                                copyToClipboard(p.name, p.path, strings.pathCopiedMsg)
+                            })
+                        }
+                        FileActionButton(text = strings.closePlain, modifier = Modifier.fillMaxWidth(), onClick = { propertiesTarget = null })
+                    }
+                }
+            }
+        }
+
+        // ZIP Name Input Dialog
+        val pendingZip = zipTargetFiles
+        if (pendingZip != null && pendingZip.isNotEmpty()) {
+            val defaultZipName = if (pendingZip.size == 1) {
+                "${pendingZip.first().nameWithoutExtension.ifBlank { pendingZip.first().name }}.zip"
+            } else {
+                "DizdarArchive.zip"
+            }
+            SimpleTextInputDialog(
+                title = strings.zipNameTitle,
+                initialValue = defaultZipName,
+                placeholder = strings.zipNameHint,
+                saveText = strings.saveBtn,
+                cancelText = strings.cancelBtn,
+                onConfirm = { archiveName ->
+                    val targets = pendingZip.toList()
+                    val destDir = targets.first().parentFile ?: currentDir
+                    zipTargetFiles = null
+                    isSelectionMode = false
+                    selectedPaths = emptySet()
+                    scope.launch(Dispatchers.IO) {
+                        val res = FileOperationsHelper.zipFiles(targets, destDir, archiveName)
+                        withContext(Dispatchers.Main) {
+                            refreshTrigger++
+                            res.fold(
+                                onSuccess = { zf -> Toast.makeText(context, strings.zipCreatedMsg(zf.name), Toast.LENGTH_LONG).show() },
+                                onFailure = { err -> Toast.makeText(context, strings.zipCreateFailed(err.localizedMessage), Toast.LENGTH_LONG).show() }
+                            )
+                        }
+                    }
+                },
+                onDismiss = { zipTargetFiles = null }
+            )
+        }
+
+        // Permanent Delete Confirmation Dialog
+        val deleteTarget = confirmPermDeleteFile
+        if (deleteTarget != null) {
+            Dialog(
+                onDismissRequest = { confirmPermDeleteFile = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xF5080B11),
+                    border = BorderStroke(1.dp, Color(0xFFFF5252)),
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 380.dp)
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(strings.confirmDeleteTitle, color = Color(0xFFFF5252), fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                        Text(strings.confirmPermDeleteMsg(deleteTarget.name), color = TextPrimary, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                FileActionButton(text = strings.confirmDeleteBtn, modifier = Modifier.fillMaxWidth(), highlight = true, onClick = {
+                                    val target = deleteTarget
+                                    confirmPermDeleteFile = null
+                                    scope.launch(Dispatchers.IO) {
+                                        val ok = runCatching { target.deleteRecursively() }.getOrDefault(false)
+                                        withContext(Dispatchers.Main) {
+                                            refreshTrigger++
+                                            Toast.makeText(context, if (ok) strings.permDeletedOk else strings.deleteFailed, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                })
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                FileActionButton(text = strings.cancelBtn, modifier = Modifier.fillMaxWidth(), onClick = { confirmPermDeleteFile = null })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty Trash Confirmation Dialog
+        if (confirmEmptyTrash) {
+            Dialog(
+                onDismissRequest = { confirmEmptyTrash = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xF5080B11),
+                    border = BorderStroke(1.dp, Color(0xFFFF5252)),
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 380.dp)
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(strings.confirmDeleteTitle, color = Color(0xFFFF5252), fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                        Text(strings.confirmEmptyTrashMsg(trashEntries.size), color = TextPrimary, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                FileActionButton(text = strings.confirmDeleteBtn, modifier = Modifier.fillMaxWidth(), highlight = true, onClick = {
+                                    confirmEmptyTrash = false
+                                    scope.launch(Dispatchers.IO) {
+                                        val n = FileOperationsHelper.emptyTrash()
+                                        withContext(Dispatchers.Main) {
+                                            refreshTrigger++
+                                            Toast.makeText(context, strings.permDeletedCount(n), Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                })
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                FileActionButton(text = strings.cancelBtn, modifier = Modifier.fillMaxWidth(), onClick = { confirmEmptyTrash = false })
+                            }
+                        }
                     }
                 }
             }
@@ -1983,14 +2992,20 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         }
 
         if (showCloudDialog) {
-            Dialog(onDismissRequest = { showCloudDialog = false }) {
+            Dialog(
+                onDismissRequest = { showCloudDialog = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xF5080B11),
                     border = BorderStroke(1.dp, AccentCyan),
-                    modifier = Modifier.widthIn(min = 280.dp, max = 360.dp)
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 380.dp)
                 ) {
-                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.padding(18.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(strings.cloudTitle, color = AccentCyan, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
                         Text(text = strings.cloudDesc, color = TextSecondary, style = MaterialTheme.typography.labelSmall)
                         listOf(
@@ -2020,12 +3035,15 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
 
         // About / Hakkında Dialog (Developer credit, version, language switcher, update check)
         if (showAboutDialog) {
-            Dialog(onDismissRequest = { showAboutDialog = false }) {
+            Dialog(
+                onDismissRequest = { showAboutDialog = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xF5080B11),
                     border = BorderStroke(1.dp, AccentCyan),
-                    modifier = Modifier.widthIn(min = 300.dp, max = 400.dp)
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 420.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(20.dp).verticalScroll(rememberScrollState()),
@@ -2084,12 +3102,15 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
         // Update Available Dialog (Bilingual + Download & Install APK or GitHub Release)
         val updateInfo = availableUpdate
         if (showUpdateDialog && updateInfo != null) {
-            Dialog(onDismissRequest = { if (!isDownloadingUpdate) showUpdateDialog = false }) {
+            Dialog(
+                onDismissRequest = { if (!isDownloadingUpdate) showUpdateDialog = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xF5080B11),
                     border = BorderStroke(1.dp, AccentCyan),
-                    modifier = Modifier.widthIn(min = 300.dp, max = 420.dp)
+                    modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 420.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(20.dp).verticalScroll(rememberScrollState()),
@@ -2164,22 +3185,35 @@ private fun TvFileManagerScreen(onClose: () -> Unit) {
 }
 
 @Composable
-private fun ServerBadge(label: String, url: String) {
+private fun ServerBadge(
+    label: String,
+    url: String,
+    copyLabel: String,
+    onCopy: () -> Unit
+) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = Color(0x2800E5FF),
         border = BorderStroke(1.dp, AccentCyan),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(text = label, color = TextSecondary, fontSize = 11.sp)
-            Text(text = url, color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(text = label, color = TextSecondary, fontSize = 11.sp)
+                Text(text = url, color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FileActionButton(text = copyLabel, onClick = onCopy)
         }
     }
 }
 
 private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
 private val VIDEO_THUMB_EXTENSIONS = setOf("mp4", "mkv", "avi", "webm", "mov", "ts", "flv")
+private val TEXT_PREVIEW_EXTENSIONS = setOf("txt", "log", "json", "xml", "md", "csv", "ini", "conf", "cfg", "m3u", "m3u8", "properties", "yml", "yaml")
 private val thumbnailCache = LruCache<String, Bitmap>(80)
 
 private fun isThumbnailSupported(file: File): Boolean {
@@ -2302,12 +3336,15 @@ private fun SimpleTextInputDialog(
     onDismiss: () -> Unit
 ) {
     var value by remember { mutableStateOf(initialValue) }
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = Color(0xF5080B11),
             border = BorderStroke(1.dp, AccentCyan),
-            modifier = Modifier.widthIn(min = 280.dp, max = 360.dp)
+            modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 380.dp)
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(text = title, color = AccentCyan, fontWeight = FontWeight.Bold)
@@ -2342,12 +3379,15 @@ private fun FileActionButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    highlight: Boolean = false
+    highlight: Boolean = false,
+    centerContent: Boolean = true
 ) {
     var isFocused by remember { mutableStateOf(false) }
     Surface(
         onClick = onClick,
-        modifier = modifier.onFocusChanged { isFocused = it.isFocused },
+        modifier = modifier
+            .heightIn(min = 38.dp)
+            .onFocusChanged { isFocused = it.isFocused },
         shape = RoundedCornerShape(8.dp),
         color = when {
             isFocused -> AccentCyan
@@ -2358,7 +3398,7 @@ private fun FileActionButton(
     ) {
         Box(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            contentAlignment = Alignment.CenterStart
+            contentAlignment = if (centerContent) Alignment.Center else Alignment.CenterStart
         ) {
             Text(
                 text = text,
